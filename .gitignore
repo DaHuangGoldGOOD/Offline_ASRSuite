@@ -1,0 +1,25 @@
+# ==== 运行环境与模型（体积大，setup.bat / 自动下载可重建）====
+.venv/
+models/
+ffmpeg/
+
+# ==== 打包产物（PyInstaller）====
+build/
+dist/
+
+# ==== 个人数据与运行产物（转写文稿是你的工作内容，别传上去）====
+outputs/
+*.log
+gui_settings.json
+voice_input_settings.json
+
+# ==== Python 缓存 ====
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# ==== 系统杂项 ====
+Thumbs.db
+desktop.ini
+.DS_Store

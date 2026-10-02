@@ -1,0 +1,572 @@
+"""Whisper 离线语音输入：置顶悬浮小窗 + 托盘常驻。
+
+- 点击悬浮窗的麦克风按钮开始录音；再次点击、或静音约 2.5 秒后自动停止，
+  识别出的文字自动粘贴到当前焦点窗口的输入处（全程离线，base 模型）。
+- 悬浮窗不抢焦点（WS_EX_NOACTIVATE）：点它时你正在打字的窗口仍是前台，
+  文字会粘到正确的地方；前台是桌面/任务栏时只复制到剪贴板，不乱粘贴。
+- 托盘菜单：识别语言 / 输入方式 / 识别模型 / 模型设备（显卡或 CPU）/
+  F9 热键开关 / 暂停 / 退出。默认中文，base 模型显存约 1GB。
+启动: start_voice_input.bat（无控制台窗口）。
+"""
+import ctypes
+import json
+import queue
+import re
+import sys
+import threading
+import time
+from pathlib import Path
+
+# 打包成 exe 后以 exe 所在目录为根；源码运行时为脚本目录
+ROOT = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent
+if sys.stdout is None or sys.stderr is None:  # pythonw 启动时重定向到日志
+    _log = open(ROOT / "voice_input.log", "a", encoding="utf-8", buffering=1)
+    sys.stdout = sys.stdout or _log
+    sys.stderr = sys.stderr or _log
+
+import numpy as np
+import pyperclip
+import pystray
+import sounddevice as sd
+import torch
+import whisper
+import winsound
+from PIL import Image, ImageDraw
+
+import floating_bar  # 本地模块：悬浮窗（顶层导入，PyInstaller 才能静态打包）
+
+SETTINGS_FILE = ROOT / "voice_input_settings.json"
+# 模型目录：exe 旁没有时回退上一级（两个 exe 共用一个发布包的布局）
+MODEL_DIR = next((c for c in (ROOT / "models", ROOT.parent / "models") if c.is_dir()),
+                 ROOT / "models")
+SAMPLE_RATE = 16000
+BLOCK_MS = 100  # 音频块大小，用于静音检测
+
+LANG_ITEMS = [("自动检测", ""), ("中文", "zh"), ("English", "en"), ("日本語", "ja")]
+# 小模型对中文标点很随意（常见英文逗号或整句无标点、还爱输出繁体），
+# 用提示词 conditioning 引导简体中文 + 中文标点，实测有效
+ZH_DEFAULT_PROMPT = "以下是普通话的句子，用简体中文和中文标点。"
+VOICE_MODELS = [("tiny（最快）", "tiny"), ("base（默认，更准）", "base"),
+                ("small（很准，稍慢）", "small"), ("medium（最准，约5GB显存）", "medium")]
+DEFAULTS = {
+    "hotkey": "f9", "hotkey_enabled": True, "language": "zh",
+    "insert_mode": "paste", "beep": True, "device": "cuda",
+    "silence": 2.5, "max_seconds": 60, "fx": None, "fy": None,
+    "voice_model": "base", "prompt": "",
+}
+RMS_VOICE = 0.012  # 高于此视为有人声
+# 明显没有输入框的前台窗口类（桌面/任务栏）：只复制不粘贴
+NO_INPUT_CLASSES = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"}
+
+# 中文语境的英文标点 → 中文标点。数字间不转（小数点 3.5 / 千分位 1,000 / 时间 12:30）
+_PUNCT_RULES = [
+    (re.compile(r"(?<!\d),(?!\d)"), "，"),
+    (re.compile(r"(?<!\d);(?!\d)"), "；"),
+    (re.compile(r"(?<!\d):(?!\d)"), "："),
+    (re.compile(r"\.{2,}"), "……"),
+    (re.compile(r"(?<!\d)\.(?!\d)"), "。"),
+    (re.compile(r"\?"), "？"),
+    (re.compile(r"!"), "！"),
+]
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def normalize_punct(text: str) -> str:
+    """识别文本含中文时，把英文标点换成中文标点；纯英文结果原样返回。"""
+    if not _CJK_RE.search(text):
+        return text
+    for pat, rep in _PUNCT_RULES:
+        text = pat.sub(rep, text)
+    return text
+
+
+def load_settings() -> dict:
+    s = dict(DEFAULTS)
+    try:
+        s.update(json.loads(SETTINGS_FILE.read_text(encoding="utf-8")))
+    except Exception:
+        pass
+    return s
+
+
+def save_settings(s: dict):
+    try:
+        SETTINGS_FILE.write_text(
+            json.dumps(s, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _user32():
+    return ctypes.windll.user32
+
+
+def foreground_class() -> str | None:
+    """当前前台窗口的类名，取不到返回 None。"""
+    try:
+        u = _user32()
+        hwnd = u.GetForegroundWindow()
+        if not hwnd:
+            return None
+        buf = ctypes.create_unicode_buffer(64)
+        u.GetClassNameW(hwnd, buf, 64)
+        return buf.value
+    except Exception:
+        return None
+
+
+class VoiceInput:
+    def __init__(self):
+        self.settings = load_settings()
+        self.model = None
+        self.device = None
+        self.loading = True
+        self.recording = False
+        self.busy = False
+        self.frames: list[np.ndarray] = []
+        self.speech_started = False
+        self.last_voice_time = 0.0
+        self.record_start = 0.0
+        self.stream = None
+        self.icon = None
+        self.fw = None  # FloatingBar，由 run() 创建
+        self.ui_q: queue.Queue = queue.Queue()
+        self._pynput = None
+        self.status_text = "正在启动..."  # 托盘菜单首行的动态标签
+
+    # ---------- UI 事件（悬浮窗在主线程 Tk，跨线程用队列）----------
+
+    def _push_state(self, state: str):
+        self.ui_q.put(("state", state))
+
+    def _push_status(self, text: str):
+        self.status_text = text
+        self.ui_q.put(("status", text))
+        print(f"[voice_input] {text}")
+        if self.icon is not None:
+            try:
+                self.icon.tooltip = f"Whisper 语音输入 | {text}"
+            except Exception:
+                pass
+
+    def _beep(self, freq: int, ms: int):
+        if self.settings.get("beep"):
+            try:
+                winsound.Beep(freq, ms)
+            except Exception:
+                pass
+
+    # ---------- 模型 ----------
+
+    def _load_model(self):
+        self.loading = True
+        self._push_state("loading")
+        model_name = str(self.settings.get("voice_model") or "base")
+        self._push_status(f"正在加载 {model_name} 模型...")
+        want = self.settings.get("device", "cuda")
+        candidates = [d for d in dict.fromkeys((want, "cpu"))
+                      if d != "cuda" or torch.cuda.is_available()]
+        self.model = None
+        for device in candidates:
+            try:
+                self.model = whisper.load_model(
+                    model_name, device=device, download_root=str(MODEL_DIR))
+                self.device = device
+                if device != want:
+                    self.settings["device"] = "cpu"
+                    save_settings(self.settings)
+                self._push_status(f"就绪（{model_name} · {device}）")
+                break
+            except Exception as e:
+                print(f"[voice_input] {device} 加载失败: {e}")
+                self.model = None
+        if self.model is None:
+            self._push_status("模型加载失败，请查看日志")
+        self.loading = False
+        self._push_state("paused" if self.settings.get("paused") else "idle")
+        if self.model is not None:
+            threading.Thread(target=self._prefetch_models, daemon=True).start()
+
+    def _prefetch_models(self):
+        """首次使用时后台补齐批量转写用的 medium 模型（已存在则跳过）。"""
+        if (MODEL_DIR / "medium.pt").exists():
+            return
+        try:
+            self._push_status("后台下载 medium 模型（批量转写用，约1.5GB，不影响语音输入）...")
+            whisper._download(whisper._MODELS["medium"], str(MODEL_DIR), False)
+            self._push_status("medium 模型已就绪（批量转写可直接使用）")
+        except Exception as e:
+            print(f"[voice_input] medium 预下载失败: {e}")
+
+    def _switch_device(self, device: str):
+        if self.settings.get("device") == device and self.model is not None:
+            return
+        self.settings["device"] = device
+        save_settings(self.settings)
+        if self.model is None:
+            threading.Thread(target=self._load_model, daemon=True).start()
+        else:
+            threading.Thread(target=self._reload_model, daemon=True).start()
+
+    def _reload_model(self):
+        self.loading = True
+        self._push_state("loading")
+        self._push_status("正在切换设备...")
+        old, self.model = self.model, None
+        del old
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        self._load_model()
+
+    # ---------- 麦克风 ----------
+
+    def _open_mic(self):
+        try:
+            if self.stream is not None:
+                self.stream.stop()
+                self.stream.close()
+        except Exception:
+            pass
+        try:
+            self.stream = sd.InputStream(
+                samplerate=SAMPLE_RATE, channels=1, dtype="float32",
+                blocksize=SAMPLE_RATE * BLOCK_MS // 1000,
+                callback=self._audio_callback)
+            self.stream.start()
+            if self.model is not None and not self.loading:
+                self._push_status("就绪")
+        except Exception as e:
+            self.stream = None
+            self._push_status(f"麦克风打开失败: {e}（托盘菜单可重试）")
+
+    def _audio_callback(self, indata, frames, time_info, status):
+        if not self.recording:
+            return
+        self.frames.append(indata.copy())
+        now = time.time()
+        rms = float(np.sqrt(np.mean(indata ** 2)))
+        if rms > RMS_VOICE:
+            self.speech_started = True
+            self.last_voice_time = now
+            return
+        silence = float(self.settings.get("silence", 2.5))
+        if self.speech_started and now - self.last_voice_time > silence:
+            self._end_record("auto")
+        elif not self.speech_started and now - self.record_start > silence:
+            self._end_record("cancel")  # 从头到尾没说话，安静取消
+        elif now - self.record_start > float(self.settings.get("max_seconds", 60)):
+            self._end_record("auto")
+
+    # ---------- 录音控制 ----------
+
+    def can_start(self) -> bool:
+        return (not self.recording and not self.loading and not self.busy
+                and not self.settings.get("paused")
+                and self.model is not None and self.stream is not None)
+
+    def toggle_record(self):
+        """悬浮窗按钮 / 热键入口：开始录音或手动停止。"""
+        if self.recording:
+            self._end_record("manual")
+        elif self.can_start():
+            self._begin_record()
+        elif self.settings.get("paused"):
+            self._push_status("已暂停（托盘菜单里恢复）")
+        elif self.loading:
+            self._push_status("模型还在加载...")
+        elif self.busy:
+            self._push_status("上一条还在识别...")
+        else:
+            self._push_status("麦克风不可用，请在托盘菜单重试")
+
+    def _begin_record(self):
+        self.frames = []
+        self.speech_started = False
+        self.record_start = time.time()
+        self.last_voice_time = self.record_start
+        self.recording = True
+        self._push_state("rec")
+        self._beep(1200, 50)
+
+    def _end_record(self, reason: str):
+        if not self.recording:
+            return
+        self.recording = False
+        audio = (np.concatenate(self.frames)[:, 0]
+                 if self.frames else np.zeros(0, dtype=np.float32))
+        self.frames = []
+        if reason == "cancel":
+            self._push_state("idle")
+            self._push_status("未检测到说话，已取消")
+            return
+        self._push_state("busy")
+        threading.Thread(target=self._finish, args=(audio,), daemon=True).start()
+
+    # ---------- 转写与输入 ----------
+
+    def _finish(self, audio: np.ndarray):
+        self.busy = True
+        try:
+            dur = len(audio) / SAMPLE_RATE
+            if dur < 0.35 or float(np.abs(audio).max(initial=0.0)) < 0.004:
+                self._push_status("太短或无声，已忽略")
+                return
+            t0 = time.time()
+            # 未自定义提示词且语言为中文时，用默认提示词引导简体中文 + 中文标点
+            prompt = (self.settings.get("prompt") or "").strip()
+            if not prompt and self.settings.get("language") == "zh":
+                prompt = ZH_DEFAULT_PROMPT
+            result = self.model.transcribe(
+                audio,
+                language=self.settings.get("language") or None,
+                task="transcribe",
+                fp16=(self.device == "cuda"),
+                beam_size=1,
+                without_timestamps=True,
+                initial_prompt=prompt or None,
+            )
+            text = result["text"].strip()
+            if not text:
+                self._push_status("没听清，再试一次")
+                return
+            text = normalize_punct(text)
+            self._insert(text)
+            self._push_status(f"已输入 {len(text)} 字（{time.time() - t0:.1f}s）")
+            self._beep(700, 60)
+        except Exception as e:
+            self._push_status(f"出错: {e}")
+        finally:
+            self.busy = False
+            if not self.settings.get("paused"):
+                self._push_state("idle")
+
+    def _insert(self, text: str):
+        mode = self.settings.get("insert_mode", "paste")
+        if mode == "type":
+            from pynput.keyboard import Controller
+            if self._pynput is None:
+                self._pynput = Controller()
+            self._pynput.type(text)
+            return
+
+        # 粘贴模式：前台明显没有输入框（桌面/任务栏）时只复制，不粘贴
+        fclass = foreground_class()
+        if fclass in NO_INPUT_CLASSES:
+            pyperclip.copy(text)
+            self._push_status("当前没有输入框，文字已复制到剪贴板")
+            return
+
+        backup = None
+        try:
+            backup = pyperclip.paste()
+        except Exception:
+            pass
+        pyperclip.copy(text)
+        try:
+            import keyboard
+            keyboard.send("ctrl+v")
+        except Exception as e:
+            pyperclip.copy(text)
+            self._push_status(f"自动粘贴失败，文字已复制到剪贴板（{e}）")
+            return
+
+        def restore():
+            time.sleep(0.8)
+            try:
+                if backup:
+                    pyperclip.copy(backup)
+            except Exception:
+                pass
+
+        threading.Thread(target=restore, daemon=True).start()
+
+    # ---------- 托盘 ----------
+
+    def _icon_image(self, color: tuple) -> Image.Image:
+        img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        d.ellipse((6, 6, 58, 58), fill=color)
+        d.ellipse((24, 20, 40, 44), fill="white")
+        return img
+
+    def _build_icon(self):
+        menu = pystray.Menu(
+            pystray.MenuItem(lambda item: self.status_text, action=None, enabled=False),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("语言", pystray.Menu(*[
+                pystray.MenuItem(d, self._make_lang_action(code), radio=True,
+                                 checked=lambda item, c=code:
+                                 self.settings.get("language") == c)
+                for d, code in LANG_ITEMS])),
+            pystray.MenuItem("输入方式", pystray.Menu(
+                pystray.MenuItem("粘贴（推荐）", self._mode_paste, radio=True,
+                                 checked=lambda item: self.settings.get("insert_mode") == "paste"),
+                pystray.MenuItem("逐字键入", self._mode_type, radio=True,
+                                 checked=lambda item: self.settings.get("insert_mode") == "type"))),
+            pystray.MenuItem("模型设备", pystray.Menu(
+                pystray.MenuItem("显卡（快）", self._dev_cuda, radio=True,
+                                 checked=lambda item: self.settings.get("device") == "cuda"),
+                pystray.MenuItem("CPU（不占显卡）", self._dev_cpu, radio=True,
+                                 checked=lambda item: self.settings.get("device") == "cpu"))),
+            pystray.MenuItem("识别模型", pystray.Menu(*[
+                pystray.MenuItem(label, self._make_model_action(name), radio=True,
+                                 checked=lambda item, n=name:
+                                 self.settings.get("voice_model", "base") == n)
+                for label, name in VOICE_MODELS])),
+            pystray.MenuItem("提示音", self._toggle_beep,
+                             checked=lambda item: self.settings.get("beep", True)),
+            pystray.MenuItem(lambda item:
+                             f"{self.settings.get('hotkey', 'f9').upper()} 热键",
+                             self._toggle_hotkey,
+                             checked=lambda item: self.settings.get("hotkey_enabled", True)),
+            pystray.MenuItem(lambda item: "恢复监听" if self.settings.get("paused")
+                             else "暂停监听", self._toggle_pause),
+            pystray.MenuItem("重新打开麦克风", self._reopen_mic),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("退出", self._quit),
+        )
+        self.icon = pystray.Icon("whisper_voice", self._icon_image((120, 120, 120, 255)),
+                                 "Whisper 语音输入", menu)
+
+    def _make_lang_action(self, code: str):
+        def action(icon, item):
+            self.settings["language"] = code
+            save_settings(self.settings)
+            self._push_status(f"语言: {self._lang_display() or '自动检测'}")
+            icon.update_menu()
+        return action
+
+    def _make_model_action(self, name: str):
+        def action(icon, item):
+            self._switch_model(name)
+            icon.update_menu()
+        return action
+
+    def _switch_model(self, name: str):
+        if self.settings.get("voice_model") == name and self.model is not None:
+            return
+        self.settings["voice_model"] = name
+        save_settings(self.settings)
+        if self.recording:
+            self._end_record("cancel")  # 换模型时丢弃半截录音
+        if self.model is None:
+            threading.Thread(target=self._load_model, daemon=True).start()
+        else:
+            threading.Thread(target=self._reload_model, daemon=True).start()
+
+    def _lang_display(self) -> str:
+        return next((d for d, c in LANG_ITEMS if c == self.settings.get("language")),
+                    self.settings.get("language", ""))
+
+    def _mode_paste(self, icon, item):
+        self.settings["insert_mode"] = "paste"
+        save_settings(self.settings)
+        icon.update_menu()
+
+    def _mode_type(self, icon, item):
+        self.settings["insert_mode"] = "type"
+        save_settings(self.settings)
+        icon.update_menu()
+
+    def _dev_cuda(self, icon, item):
+        self._switch_device("cuda")
+        icon.update_menu()
+
+    def _dev_cpu(self, icon, item):
+        self._switch_device("cpu")
+        icon.update_menu()
+
+    def _toggle_beep(self, icon, item):
+        self.settings["beep"] = not self.settings.get("beep", True)
+        save_settings(self.settings)
+        icon.update_menu()
+
+    def _toggle_hotkey(self, icon, item):
+        self.settings["hotkey_enabled"] = not self.settings.get("hotkey_enabled", True)
+        save_settings(self.settings)
+        self._push_status("热键已开启" if self.settings["hotkey_enabled"] else "热键已关闭")
+        icon.update_menu()
+
+    def _toggle_pause(self, icon, item):
+        self.settings["paused"] = not self.settings.get("paused", False)
+        if self.settings["paused"]:
+            self._push_status("已暂停")
+            self._push_state("paused")
+        else:
+            self._push_status("已恢复")
+            self._push_state("idle")
+        icon.update_menu()
+
+    def _reopen_mic(self, icon, item):
+        self._open_mic()
+        icon.update_menu()
+
+    def _quit(self, icon, item):
+        icon.stop()
+        self.ui_q.put(("quit", None))
+
+    # ---------- 主循环 ----------
+
+    def run(self):
+        self._build_icon()
+        self.icon.run_detached()  # 托盘在自己的线程里跑
+        self.fw = floating_bar.FloatingBar(self)  # Tk 必须在主线程
+        threading.Thread(target=self._load_model, daemon=True).start()
+        self._open_mic()
+        self._register_hotkey()
+        self.fw.after(80, self._poll_ui)
+        self.fw.run()  # 阻塞直到退出
+        # ---- 清理 ----
+        try:
+            import keyboard
+            keyboard.unhook_all()
+        except Exception:
+            pass
+        try:
+            if self.stream is not None:
+                self.stream.stop()
+                self.stream.close()
+        except Exception:
+            pass
+
+    def _poll_ui(self):
+        try:
+            while True:
+                kind, payload = self.ui_q.get_nowait()
+                if kind == "state":
+                    self.fw.set_state(payload)
+                elif kind == "status":
+                    self.fw.set_status(payload)
+                elif kind == "quit":
+                    self.fw.quit()
+                    return
+        except queue.Empty:
+            pass
+        if self.fw is not None:
+            self.fw.after(80, self._poll_ui)
+
+    def _register_hotkey(self):
+        if not self.settings.get("hotkey_enabled", True):
+            return
+        key = self.settings.get("hotkey", "f9")
+        try:
+            import keyboard
+            keyboard.on_press_key(key, self._hotkey_press)
+            keyboard.on_release_key(key, self._hotkey_release)
+        except Exception as e:
+            self._push_status(f"热键 {key} 注册失败: {e}（试试以管理员运行）")
+
+    def _hotkey_press(self, _event):
+        if self.settings.get("hotkey_enabled", True):
+            self.toggle_record()
+
+    def _hotkey_release(self, _event):
+        pass  # 按钮模式：热键也走点击切换，与悬浮窗行为一致
+
+
+def main():
+    VoiceInput().run()
+
+
+if __name__ == "__main__":
+    main()

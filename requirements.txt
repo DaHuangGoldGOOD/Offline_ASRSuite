@@ -1,0 +1,21 @@
+# 核心 ASR（torch 需单独安装 CUDA 版，见 setup.bat / README 安装步骤）
+openai-whisper==20250625
+
+# HTTP API 服务（server.py）
+fastapi==0.141.1
+uvicorn[standard]==0.54.0
+python-multipart==0.0.32
+
+# 便携版 ffmpeg 的来源（setup.bat / fetch_ffmpeg.py 从中提取 ffmpeg.exe）
+imageio-ffmpeg
+
+# 批量转写 GUI 的拖拽支持（未安装时 GUI 仍可用，只是不能拖入文件）
+tkinterdnd2==0.6.3
+
+# 语音输入（voice_input.py，托盘常驻按住说话）
+sounddevice==0.5.6
+keyboard==0.13.5
+pynput==1.8.2
+pyperclip==1.11.0
+pystray==0.19.5
+pillow==12.3.0

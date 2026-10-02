@@ -97,11 +97,10 @@ class FloatingBar:
             self._draw_button(STATE_COLOR["loading"])  # 素材缺失时的内置图形
         else:
             self._has_imgs = True
-        # 顶层 TkTopLevel 包装窗口要等首次映射后才存在，过早期设样式会设到
-        # TkChild 上；映射后补设（幂等），500ms 再补一次保险
+        # 顶层 TkTopLevel 包装窗口要等首次映射后才存在，且映射时 Tk 会重写
+        # 扩展样式——一次性设置会输给时序竞态，改为周期性自愈式补设（幂等）
         self.hwnd = 0
-        self.root.after(50, self._make_noactivate)
-        self.root.after(500, self._make_noactivate)
+        self.root.after(50, self._ensure_noactivate)
         self._sample_fg()
 
     # ---------- 按钮渲染 ----------
@@ -181,8 +180,10 @@ class FloatingBar:
     # ---------- 不抢焦点 ----------
 
     def _sample_fg(self):
-        """每 0.5s 记录一次"最近的前台窗口"，作为点击后还原焦点的目标。"""
+        """每 0.5s：补齐 NOACTIVATE 样式（自愈）+ 记录最近的前台窗口，
+        作为点击后还原焦点的目标。"""
         try:
+            self._ensure_noactivate()
             fg = ctypes.windll.user32.GetForegroundWindow()
             if fg and fg != self.hwnd and fg != self.root.winfo_id():
                 self._last_fg = fg
@@ -190,7 +191,8 @@ class FloatingBar:
             pass
         self.root.after(500, self._sample_fg)
 
-    def _make_noactivate(self):
+    def _ensure_noactivate(self):
+        """确保当前顶层窗口带 NOACTIVATE；幂等，窗口重建后也能自动补上。"""
         u = ctypes.windll.user32
         u.GetAncestor.argtypes = [ctypes.c_void_p, ctypes.c_uint]
         u.GetAncestor.restype = ctypes.c_void_p
@@ -204,8 +206,9 @@ class FloatingBar:
         GA_ROOT = 2
         hwnd = u.GetAncestor(raw_id, GA_ROOT) or raw_id
         style = u.GetWindowLongPtrW(hwnd, GWL_EXSTYLE) or 0
-        u.SetWindowLongPtrW(hwnd, GWL_EXSTYLE,
-                            style | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
+        if not (style & WS_EX_NOACTIVATE):
+            u.SetWindowLongPtrW(hwnd, GWL_EXSTYLE,
+                                style | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
         self.hwnd = hwnd
 
     # ---------- 拖动 ----------

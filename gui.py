@@ -28,10 +28,16 @@ if sys.stdout is None or sys.stderr is None:
     sys.stdout = sys.stdout or _log
     sys.stderr = sys.stderr or _log
 
-# whisper 解码音频依赖 ffmpeg：源码运行用项目内便携版；打包运行用 imageio_ffmpeg 自带的
+# whisper 解码音频依赖 ffmpeg，且要求 PATH 里的可执行文件恰好叫 ffmpeg.exe：
+# 源码运行用项目内便携版；打包运行把 imageio_ffmpeg 自带的 exe 复制改名后加入 PATH
 try:
     import imageio_ffmpeg
-    os.environ["PATH"] = str(Path(imageio_ffmpeg.get_ffmpeg_exe()).parent) + os.pathsep + os.environ.get("PATH", "")
+    import shutil
+    _ff = Path(imageio_ffmpeg.get_ffmpeg_exe())
+    _named = _ff.parent / "ffmpeg.exe"
+    if not _named.exists():
+        shutil.copy2(_ff, _named)
+    os.environ["PATH"] = str(_named.parent) + os.pathsep + os.environ.get("PATH", "")
 except Exception:
     pass
 os.environ["PATH"] = str(ROOT / "ffmpeg" / "bin") + os.pathsep + os.environ.get("PATH", "")

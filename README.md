@@ -8,8 +8,8 @@
 
 | 功能 | 入口 | 说明 |
 |---|---|---|
-| 批量转写（图形界面） | `gui.py` | 文件列表 / **拖拽添加**，输出 txt/srt/vtt/tsv/json 与 **Premiere 轨道字幕 XML**（字体、字号、描边、分辨率、帧率可视化调整） |
-| 语音输入（悬浮窗+托盘） | `voice_input.py` | 点按钮说话，停顿自动断句，文字直接粘贴到当前窗口；不抢焦点；中文标点归一化；全局热键 |
+| 批量转写 + PR字幕 | `gui.py` | 按钮或拖拽添加，输出 txt/srt/vtt/tsv/json 或者 Premiere 轨道字幕 XML（字体、字号、描边、分辨率、帧率可调整，更详细设置推荐PR里改） |
+| 语音输入 | `voice_input.py` | 点击按钮说话，停顿自动断句，文字直接粘贴到当前窗口；不抢焦点窗口；中文标点归一化；全局热键 |
 | HTTP API 服务 | `server.py` | `POST /transcribe`、`GET /health`，自带 Swagger 调试页 |
 | 命令行 | `whisper` CLI | 透传官方 whisper 全部参数 |
 
@@ -23,7 +23,7 @@
 ## 快速开始
 
 你可以直接从网盘下载打包好的程序，或者是跟着下面的提示在自己的电脑上部署。
-已打包程序下载地址：
+已打包程序下载地址：https://pan.baidu.com/s/1lEtp4X9YcuGYnLZNyQMJGw?pwd=6gs9 提取码: 6gs9 
 
 部署方法：
 
@@ -103,7 +103,7 @@ curl -F "file=@audio.mp3" -F "language=zh" http://127.0.0.1:8000/transcribe
 .venv\Scripts\python -m PyInstaller --noconfirm --clean --onedir --windowed --name VoiceInput --icon VoiceInput.ico --collect-all whisper --collect-all tiktoken --collect-all numba --collect-all pystray --collect-all pynput --collect-all sounddevice --add-data "mic.png;." --add-data "background.png;." voice_input.py
 ```
 
-**两个 exe 可以共用一份 `_internal` 运行库**：把 `dist\VoiceInput\_internal` 中 ASRWrite 缺少的文件并入 `dist\ASRWrite\_internal`，再把 `VoiceInput.exe` 拷过去，整体积从 8GB 降到约 4.3GB。模型不打包，放在 exe 旁的 `models\` 目录即可。
+**两个 exe 可以共用一份 `_internal` 运行库**：把 `dist\VoiceInput\_internal` 中 ASRWrite 缺少的文件并入 `dist\ASRWrite\_internal`，再把 `VoiceInput.exe` 拷过去，整体积从 8GB 降到约 4.3GB。模型不打包，放在 exe 旁的 `models\` 目录即可。`gui.py` 启动时会自动把 imageio_ffmpeg 自带的 ffmpeg 复制改名为 `ffmpeg.exe`（whisper 按这个名字调用），无需手动处理。
 
 ## 项目结构
 

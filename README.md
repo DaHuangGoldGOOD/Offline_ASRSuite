@@ -59,6 +59,7 @@ setup.bat
 - **添加文件 / 添加文件夹 / 直接拖入窗口**：文件夹递归扫描音视频文件（mp3/wav/flac/m4a/mp4/mkv/mov 等），自动去重
 - **一键批量**：转写跑在后台线程，列表实时显示每个文件的状态与耗时；双击某行可在资源管理器中定位输出文件
 - **输出格式**：`txt` / `srt` / `vtt` / `tsv` / `json` 按需勾选，默认写入 `outputs\`
+- **字幕自动断句**：`srt` / `vtt` / `prxml` 会按标点把 Whisper 拼在一起的长句自动拆成短字幕（默认单条 ≤16 字，PR 参数面板可调 8-80），时间按字数比例分配；`txt` / `json` / `tsv` 保持 Whisper 原始分段，方便二次处理
 - **提示词（可选，非必填）**：界面上的"提示词"留空时按 Whisper 原始行为输出（不引导）；填写后可引导专有名词、标点与简繁风格，例如「以下是关于音游 Arc 和 PTT 评分系统的普通话讲解，用简体中文和中文标点。」把关键词自然写进一句话里即可。注意与语音输入不同——批量转写不会自动套用引导语，要不要引导完全由这里决定
 - **PR 轨道字幕**：勾选后每个音频额外生成 Premiere 序列 XML（xmeml v5）——在 PR 里 `文件 > 导入`，每句字幕是轨道上独立的文本剪辑，可拖动、裁剪、双击改字。参数面板可调字体、字号、描边宽度、分辨率、帧率
 - **设置自动记忆**：模型、语言、输出目录等下次打开无需重配
@@ -95,15 +96,21 @@ curl -F "file=@audio.mp3" -F "language=zh" http://127.0.0.1:8000/transcribe
 
 ## 打包成免安装 EXE（可选）
 
-装好 PyInstaller（`pip install pyinstaller`）后在本目录执行：
+改完代码想更新 exe，一条命令即可（脚本只构建并替换 exe 本体，不重复拷贝 4GB 运行库；有 `build\` 缓存时只需 1-2 分钟）：
 
 ```bat
-.venv\Scripts\python -m PyInstaller --noconfirm --clean --onedir --windowed --name ASRWrite --icon ASRWrite.ico --collect-all whisper --collect-all tiktoken --collect-all tkinterdnd2 --collect-all numba --collect-data imageio_ffmpeg gui.py
-
-.venv\Scripts\python -m PyInstaller --noconfirm --clean --onedir --windowed --name VoiceInput --icon VoiceInput.ico --collect-all whisper --collect-all tiktoken --collect-all numba --collect-all pystray --collect-all pynput --collect-all sounddevice --add-data "mic.png;." --add-data "background.png;." voice_input.py
+.venv\Scripts\python repackage.py             :: 更新两个程序
+.venv\Scripts\python repackage.py ASRWrite    :: 只更新批量转写
+.venv\Scripts\python repackage.py --clean     :: 清空缓存完整重建（升级依赖后建议执行）
 ```
 
-**两个 exe 可以共用一份 `_internal` 运行库**：把 `dist\VoiceInput\_internal` 中 ASRWrite 缺少的文件并入 `dist\ASRWrite\_internal`，再把 `VoiceInput.exe` 拷过去，整体积从 8GB 降到约 4.3GB。模型不打包，放在 exe 旁的 `models\` 目录即可。`gui.py` 启动时会自动把 imageio_ffmpeg 自带的 ffmpeg 复制改名为 `ffmpeg.exe`（whisper 按这个名字调用），无需手动处理。
+说明：
+
+- 产物在 `dist\WhisperSuite\`，该文件夹就是最终发布目录（两个 exe 共用一份 `_internal` 运行库，整体约 4.1GB）
+- 默认**只换 exe 本体、不动运行库**——没升级依赖就不需要重复拷贝；升级了 pip 依赖或新增第三方库时加 `--with-runtime` 连 `_internal` 一起覆盖
+- `build\` 是 PyInstaller 的分析缓存（几个 GB），保留它后续打包只需 1-2 分钟；不需要时可整个删掉
+- PyInstaller 不在 `requirements.txt` 里（打包是可选步骤）：首次打包前执行 `.venv\Scripts\pip install pyinstaller` 即可
+- 模型不打包，放在 exe 旁的 `models\` 目录即可；`gui.py` 启动时会自动把 imageio_ffmpeg 自带的 ffmpeg 复制改名为 `ffmpeg.exe`（whisper 按这个名字调用），无需手动处理
 
 ## 项目结构
 

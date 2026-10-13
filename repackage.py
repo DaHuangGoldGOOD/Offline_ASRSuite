@@ -1,0 +1,99 @@
+"""增量打包：只构建并替换 dist\\WhisperSuite 里的 exe 本体。
+
+运行库 _internal（torch CUDA 库等约 4GB）默认完全不动——没升级依赖就
+不需要重新拷贝，WhisperSuite 里本来就有一份。
+
+用法（在项目根目录）:
+  .venv\\Scripts\\python repackage.py             # 打包并更新两个 exe
+  .venv\\Scripts\\python repackage.py ASRWrite    # 只更新批量转写
+  .venv\\Scripts\\python repackage.py VoiceInput  # 只更新语音输入
+
+可选参数:
+  --with-runtime  连 _internal 运行库一起覆盖（升级了 pip 依赖、
+                  新增了第三方库，或想完整重建发布目录时使用）
+  --clean         清空 PyInstaller 缓存完整重建
+
+提示: PyInstaller 不在 requirements.txt 里（打包是可选步骤），
+首次打包前执行 .venv\\Scripts\\pip install pyinstaller 即可。
+"""
+import argparse
+import shutil
+import subprocess
+from pathlib import Path
+
+ROOT = Path(__file__).parent
+PYI = ROOT / ".venv" / "Scripts" / "python.exe"
+SUITE = ROOT / "dist" / "WhisperSuite"
+
+APPS = {
+    "ASRWrite": {
+        "entry": "gui.py",
+        "args": [
+            "--collect-all", "whisper", "--collect-all", "tiktoken",
+            "--collect-all", "tkinterdnd2", "--collect-all", "numba",
+            "--collect-data", "imageio_ffmpeg",
+            "--hidden-import", "pr_xml", "--hidden-import", "sub_split",
+        ],
+    },
+    "VoiceInput": {
+        "entry": "voice_input.py",
+        "args": [
+            "--collect-all", "whisper", "--collect-all", "tiktoken",
+            "--collect-all", "numba", "--collect-all", "pystray",
+            "--collect-all", "pynput", "--collect-all", "sounddevice",
+            "--add-data", "mic.png;.", "--add-data", "background.png;.",
+        ],
+    },
+}
+
+
+def build(name: str, clean: bool):
+    cfg = APPS[name]
+    cmd = [str(PYI), "-m", "PyInstaller", "--noconfirm", "--onedir",
+           "--windowed", "--name", name, "--icon", f"{name}.ico"]
+    if clean:
+        cmd.append("--clean")
+    cmd += cfg["args"] + [cfg["entry"]]
+    print(f"[{name}] 开始打包" + ("（完整重建）" if clean else "（复用缓存）") + " ...")
+    subprocess.run(cmd, check=True, cwd=str(ROOT))
+
+
+def deploy(name: str, with_runtime: bool):
+    src = ROOT / "dist" / name
+    exe_src = src / f"{name}.exe"
+    if not exe_src.is_file():
+        raise SystemExit(f"[{name}] 打包产物缺失: {exe_src}")
+    SUITE.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(exe_src, SUITE / f"{name}.exe")
+    if with_runtime:
+        dst_int = SUITE / "_internal"
+        if dst_int.exists():
+            shutil.rmtree(dst_int)
+        shutil.copytree(src / "_internal", dst_int)
+        print(f"[{name}] exe + 运行库已覆盖更新")
+    else:
+        print(f"[{name}] exe 已更新（运行库未动）")
+    shutil.rmtree(src)  # 清掉临时输出文件夹
+    print(f"[{name}] 完成：dist\\WhisperSuite\\{name}.exe")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="增量打包 WhisperSuite 的 exe（只换程序本体）")
+    parser.add_argument("apps", nargs="*", choices=[*APPS.keys()],
+                        help="要打包的程序，缺省为全部")
+    parser.add_argument("--with-runtime", action="store_true",
+                        help="连 _internal 运行库一起覆盖（依赖有变化时用）")
+    parser.add_argument("--clean", action="store_true",
+                        help="清空 PyInstaller 缓存完整重建")
+    args = parser.parse_args()
+    if not PYI.is_file():
+        raise SystemExit("未找到 .venv，请先运行 setup.bat")
+    names = args.apps or list(APPS)
+    for name in names:
+        build(name, args.clean)
+        deploy(name, args.with_runtime)
+    print("完成。dist\\WhisperSuite 即为最终发布目录。")
+
+
+if __name__ == "__main__":
+    main()

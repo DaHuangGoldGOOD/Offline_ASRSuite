@@ -47,6 +47,7 @@ import whisper
 from whisper.utils import get_writer
 
 import pr_xml  # 本地模块：生成 Premiere 轨道字幕 XML
+import sub_split  # 本地模块：字幕断句
 
 SETTINGS_FILE = ROOT / "gui_settings.json"
 
@@ -90,7 +91,7 @@ def load_settings() -> dict:
         "model": "medium", "language": "", "task": "transcribe",
         "formats": ["txt", "srt"], "outdir": str(ROOT / "outputs"), "prompt": "",
         "prfps": 25, "prfont": "Microsoft YaHei", "prfontsize": 72,
-        "prstroke": 5, "prwidth": 1920, "prheight": 1080,
+        "prstroke": 5, "prwidth": 1920, "prheight": 1080, "sub_max": 16,
     }
     try:
         defaults.update(json.loads(SETTINGS_FILE.read_text(encoding="utf-8")))
@@ -200,6 +201,11 @@ class App:
         self.spn_prstroke = ttk.Spinbox(pr1, from_=0, to=100,
                                         textvariable=self.var_prstroke, width=4)
         self.spn_prstroke.pack(side="left", padx=(4, 0))
+        ttk.Label(pr1, text="单条字幕≤字数:").pack(side="left", padx=(10, 0))
+        self.var_submax = tk.StringVar(value=str(s.get("sub_max", 16)))
+        self.spn_submax = ttk.Spinbox(pr1, from_=8, to=80,
+                                      textvariable=self.var_submax, width=4)
+        self.spn_submax.pack(side="left", padx=(4, 0))
 
         pr2 = ttk.Frame(self.pr_panel)
         pr2.pack(fill="x", **pad)
@@ -370,6 +376,7 @@ class App:
             "prwidth": num(self.var_prwidth, 16, 8192, 1920) // 2 * 2,
             "prheight": num(self.var_prheight, 16, 8192, 1080) // 2 * 2,
             "prfps": num(self.cmb_prfps, 1, 120, 25),
+            "sub_max": num(self.var_submax, 8, 200, 16),
         }
 
     # ---------------- 文件列表 ----------------
@@ -510,7 +517,7 @@ class App:
                   self.cmb_prfont, self.cmb_prpreset):
             w.config(state="disabled" if running else "readonly")
         for w in (self.spn_prsize, self.spn_prstroke, self.spn_prwidth,
-                  self.spn_prheight):
+                  self.spn_prheight, self.spn_submax):
             w.config(state="disabled" if running else "normal")
         self.progress.config(maximum=max(total, 1), value=0)
 
@@ -575,18 +582,28 @@ class App:
                         base = f"{Path(path).stem} ({n})"
                     used_bases.add(base)
                     outputs = []
+                    # 字幕类输出（srt/vtt/prxml）先做断句；txt/json/tsv 保持原始分段
+                    if any(f in ("srt", "vtt", "prxml") for f in st["formats"]):
+                        sub_segs = sub_split.split_for_subtitles(
+                            result.get("segments", []),
+                            max_chars=int(st.get("sub_max", 16)))
+                        write_result = dict(result, segments=sub_segs)
+                    else:
+                        write_result = result
                     for fmt, ext in zip(st["formats"], exts):
+                        target = outdir / f"{base}{Path(path).suffix}"
                         if fmt == "prxml":
                             pr_xml.write_premiere_xml(
-                                result, str(outdir / f"{base}.xml"), base,
+                                write_result, str(outdir / f"{base}.xml"), base,
                                 fps=int(st.get("prfps", 25)),
                                 width=int(st.get("prwidth", 1920)),
                                 height=int(st.get("prheight", 1080)),
                                 font=st.get("prfont", "Microsoft YaHei"),
                                 font_size=int(st.get("prfontsize", 72)),
                                 stroke_width=int(st.get("prstroke", 5)))
+                        elif fmt in ("srt", "vtt"):
+                            get_writer(fmt, str(outdir))(write_result, str(target))
                         else:
-                            target = outdir / f"{base}{Path(path).suffix}"
                             get_writer(fmt, str(outdir))(result, str(target))
                         outputs.append(str(outdir / f"{base}.{ext}"))
                     elapsed = time.time() - t0

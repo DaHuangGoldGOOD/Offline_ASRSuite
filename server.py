@@ -21,6 +21,7 @@ import whisper
 from whisper.utils import get_writer
 
 import pr_xml  # 本地模块：生成 Premiere 轨道字幕 XML
+import sub_split  # 本地模块：字幕断句
 
 ROOT = Path(__file__).parent
 MODEL_DIR = ROOT / "models"
@@ -93,6 +94,7 @@ async def transcribe(
     pr_font: str = Form("Microsoft YaHei", description="prxml 字体内部名，如 Microsoft YaHei / SimHei"),
     pr_font_size: int = Form(72, description="prxml 字号"),
     pr_stroke_width: int = Form(5, description="prxml 描边宽度，0 为关闭描边"),
+    sub_max_chars: int = Form(16, description="字幕单条最大字数（srt/vtt/prxml 断句用）"),
 ):
     if task not in ("transcribe", "translate"):
         raise HTTPException(400, "task 只能为 transcribe 或 translate")
@@ -113,17 +115,23 @@ async def transcribe(
         )
         elapsed = time.time() - start
 
+        sub_segs = None
+        if response_format in ("srt", "vtt", "prxml"):
+            sub_segs = sub_split.split_for_subtitles(
+                result.get("segments", []),
+                max_chars=max(8, min(200, sub_max_chars)))
+        write_result = dict(result, segments=sub_segs) if sub_segs is not None else result
         if response_format == "prxml":
             out_path = tmp_dir / "out.xml"
             pr_xml.write_premiere_xml(
-                result, str(out_path), Path(file.filename or "subtitle").stem,
+                write_result, str(out_path), Path(file.filename or "subtitle").stem,
                 fps=fps, width=pr_width, height=pr_height, font=pr_font,
                 font_size=pr_font_size, stroke_width=pr_stroke_width,
             )
             text = out_path.read_text(encoding="utf-8-sig")
         elif response_format in TEXT_FORMATS:
             # 临时输入文件名为 input.*，输出即 tmp_dir/input.{txt|srt|vtt|tsv}
-            get_writer(response_format, str(tmp_dir))(result, str(tmp_path))
+            get_writer(response_format, str(tmp_dir))(write_result, str(tmp_path))
             text = (tmp_dir / f"input.{response_format}").read_text(encoding="utf-8")
     finally:
         for p in tmp_dir.glob("*"):

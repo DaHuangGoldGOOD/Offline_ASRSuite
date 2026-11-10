@@ -1,11 +1,13 @@
-"""Whisper 离线语音输入：置顶悬浮小窗 + 托盘常驻。
+"""离线语音输入：置顶悬浮小窗 + 托盘常驻。
 
 - 点击悬浮窗的麦克风按钮开始录音；再次点击、或静音约 2.5 秒后自动停止，
-  识别出的文字自动粘贴到当前焦点窗口的输入处（全程离线，base 模型）。
+  识别出的文字自动粘贴到当前焦点窗口的输入处（全程离线）。
+- 默认引擎为 SenseVoice（中文更准、CPU 实时），托盘里可切换 Whisper / Paraformer，
+  引擎与模型的下载、加载、转写统一走 asr_engine 适配层。
 - 悬浮窗不抢焦点（WS_EX_NOACTIVATE）：点它时你正在打字的窗口仍是前台，
   文字会粘到正确的地方；前台是桌面/任务栏时只复制到剪贴板，不乱粘贴。
-- 托盘菜单：识别语言 / 输入方式 / 识别模型 / 模型设备（显卡或 CPU）/
-  F9 热键开关 / 暂停 / 退出。默认中文，base 模型显存约 1GB。
+- 托盘菜单：识别语言 / 输入方式 / 识别引擎 / 识别模型 / 模型设备（仅 Whisper 引擎）/
+  F9 热键开关 / 暂停 / 退出。默认中文。
 启动: start_voice_input.bat（无控制台窗口）。
 """
 import ctypes
@@ -29,30 +31,37 @@ import pyperclip
 import pystray
 import sounddevice as sd
 import torch
-import whisper
 import winsound
 from PIL import Image, ImageDraw
 
+import asr_engine  # 本地模块：引擎适配层（下载/加载/转写）
 import floating_bar  # 本地模块：悬浮窗（顶层导入，PyInstaller 才能静态打包）
 
 SETTINGS_FILE = ROOT / "voice_input_settings.json"
-# 模型目录：exe 旁没有时回退上一级（两个 exe 共用一个发布包的布局）
-MODEL_DIR = next((c for c in (ROOT / "models", ROOT.parent / "models") if c.is_dir()),
-                 ROOT / "models")
+MODEL_DIR = asr_engine.MODEL_DIR
 SAMPLE_RATE = 16000
 BLOCK_MS = 100  # 音频块大小，用于静音检测
 
-LANG_ITEMS = [("自动检测", ""), ("中文", "zh"), ("English", "en"), ("日本語", "ja")]
-# 小模型对中文标点很随意（常见英文逗号或整句无标点、还爱输出繁体），
-# 用提示词 conditioning 引导简体中文 + 中文标点，实测有效
+# 语言列表按引擎不同，托盘菜单据此过滤；见 asr_engine.ENGINES[engine]["languages"]
+# Whisper 小模型对中文标点很随意（常见英文逗号或整句无标点、还爱输出繁体），
+# 用提示词 conditioning 引导简体中文 + 中文标点，实测有效（仅 Whisper 引擎使用）
 ZH_DEFAULT_PROMPT = "以下是普通话的句子，用简体中文和中文标点。"
-VOICE_MODELS = [("tiny（最快）", "tiny"), ("base（默认，更准）", "base"),
-                ("small（很准，稍慢）", "small"), ("medium（最准，约5GB显存）", "medium")]
+# 语音输入场景的 Whisper 档位（large 系太大不进语音输入菜单）
+WHISPER_VOICE_KEYS = ("tiny", "base", "small", "medium")
+# 各引擎在托盘里可选的模型档位：{(引擎): [(显示名, 模型key), ...]}
+VOICE_MODELS = {
+    eng: [(f"{info['label']}（{info['size']}）", key)
+          for key, info in data["models"].items()
+          if eng != "whisper" or key in WHISPER_VOICE_KEYS]
+    for eng, data in asr_engine.ENGINES.items()
+}
+# 语音输入默认引擎：SenseVoice（中文准确率高、CPU 即实时，短句延迟最低）
+DEFAULT_ENGINE = "sensevoice"
 DEFAULTS = {
     "hotkey": "f9", "hotkey_enabled": True, "language": "zh",
     "insert_mode": "paste", "beep": True, "device": "cuda",
     "silence": 2.5, "max_seconds": 60, "fx": None, "fy": None,
-    "voice_model": "base", "prompt": "",
+    "engine": DEFAULT_ENGINE, "voice_model": "base", "prompt": "",
 }
 RMS_VOICE = 0.012  # 高于此视为有人声
 # 明显没有输入框的前台窗口类（桌面/任务栏）：只复制不粘贴
@@ -120,6 +129,7 @@ class VoiceInput:
         self.settings = load_settings()
         self.model = None
         self.device = None
+        self.engine = None  # 当前引擎（加载后由 _load_model 写入）
         self.loading = True
         self.recording = False
         self.busy = False
@@ -145,7 +155,7 @@ class VoiceInput:
         print(f"[voice_input] {text}")
         if self.icon is not None:
             try:
-                self.icon.tooltip = f"Whisper 语音输入 | {text}"
+                self.icon.tooltip = f"离线语音输入 | {text}"
             except Exception:
                 pass
 
@@ -161,24 +171,46 @@ class VoiceInput:
     def _load_model(self):
         self.loading = True
         self._push_state("loading")
-        model_name = str(self.settings.get("voice_model") or "base")
-        self._push_status(f"正在加载 {model_name} 模型...")
+        engine = str(self.settings.get("engine") or DEFAULT_ENGINE)
+        if engine not in asr_engine.ENGINES:
+            engine = DEFAULT_ENGINE
+        self.engine = engine
+        model_name = str(self.settings.get("voice_model") or
+                         asr_engine.default_model(engine))
+        if model_name not in asr_engine.ENGINES[engine]["models"]:
+            # 旧配置里的模型名与新引擎不匹配时回退引擎默认档
+            model_name = asr_engine.default_model(engine)
+            self.settings["voice_model"] = model_name
+            save_settings(self.settings)
+        self._push_status(f"正在加载 {asr_engine.engine_label(engine)} {model_name}...")
         want = self.settings.get("device", "cuda")
-        candidates = [d for d in dict.fromkeys((want, "cpu"))
-                      if d != "cuda" or torch.cuda.is_available()]
+        if engine == "whisper":
+            candidates = [d for d in dict.fromkeys((want, "cpu"))
+                          if d != "cuda" or torch.cuda.is_available()]
+        else:
+            candidates = ["cpu"]  # sherpa 系 int8 模型 CPU 即实时，不占显存
         self.model = None
+
+        def download_progress(done_bytes: int, total_bytes: int):
+            if total_bytes:
+                self._push_status(f"正在下载模型... {done_bytes / (1 << 20):.0f}MB / "
+                                  f"{total_bytes / (1 << 20):.0f}MB")
+            else:
+                self._push_status(f"正在下载模型... {done_bytes / (1 << 20):.0f}MB")
+
         for device in candidates:
             try:
-                self.model = whisper.load_model(
-                    model_name, device=device, download_root=str(MODEL_DIR))
+                self.model = asr_engine.load(engine, model_name, device=device,
+                                             progress_cb=download_progress)
                 self.device = device
-                if device != want:
+                if engine == "whisper" and device != want:
                     self.settings["device"] = "cpu"
                     save_settings(self.settings)
-                self._push_status(f"就绪（{model_name} · {device}）")
+                self._push_status(
+                    f"就绪（{asr_engine.engine_label(engine)} · {device}）")
                 break
             except Exception as e:
-                print(f"[voice_input] {device} 加载失败: {e}")
+                print(f"[voice_input] {engine}/{model_name} {device} 加载失败: {e}")
                 self.model = None
         if self.model is None:
             self._push_status("模型加载失败，请查看日志")
@@ -188,17 +220,20 @@ class VoiceInput:
             threading.Thread(target=self._prefetch_models, daemon=True).start()
 
     def _prefetch_models(self):
-        """首次使用时后台补齐批量转写用的 medium 模型（已存在则跳过）。"""
-        if (MODEL_DIR / "medium.pt").exists():
+        """首次使用时后台补齐批量转写用的 Whisper medium 模型（已存在则跳过）。"""
+        if asr_engine.is_downloaded("whisper", "medium"):
             return
         try:
             self._push_status("后台下载 medium 模型（批量转写用，约1.5GB，不影响语音输入）...")
-            whisper._download(whisper._MODELS["medium"], str(MODEL_DIR), False)
+            asr_engine.ensure_downloaded("whisper", "medium")
             self._push_status("medium 模型已就绪（批量转写可直接使用）")
         except Exception as e:
             print(f"[voice_input] medium 预下载失败: {e}")
 
     def _switch_device(self, device: str):
+        if self._current_engine() != "whisper":
+            self._push_status("模型设备选项仅 Whisper 引擎支持（其他引擎固定 CPU）")
+            return
         if self.settings.get("device") == device and self.model is not None:
             return
         self.settings["device"] = device
@@ -312,18 +347,23 @@ class VoiceInput:
                 self._push_status("太短或无声，已忽略")
                 return
             t0 = time.time()
-            # 未自定义提示词且语言为中文时，用默认提示词引导简体中文 + 中文标点
+            # 提示词引导：Whisper 用 conditioning（中文默认引导简体+中文标点），
+            # Qwen3 映射为逗号分隔热词；其余引擎不支持，不传
             prompt = (self.settings.get("prompt") or "").strip()
-            if not prompt and self.settings.get("language") == "zh":
+            if self.engine == "whisper" and not prompt \
+                    and self.settings.get("language") == "zh":
                 prompt = ZH_DEFAULT_PROMPT
+            init_prompt = (prompt or None) if self.engine in ("whisper", "qwen3") \
+                else None
+            # 适配层统一转写：SenseVoice/Paraformer 直接收 16k float32 数组，
+            # 模型下载/加载/CPU 回退等差异都在 asr_engine 内部处理
             result = self.model.transcribe(
                 audio,
                 language=self.settings.get("language") or None,
                 task="transcribe",
-                fp16=(self.device == "cuda"),
-                beam_size=1,
-                without_timestamps=True,
-                initial_prompt=prompt or None,
+                fast=True,
+                want_timestamps=False,
+                initial_prompt=init_prompt,
             )
             text = result["text"].strip()
             if not text:
@@ -390,29 +430,49 @@ class VoiceInput:
         return img
 
     def _build_icon(self):
+        # 识别模型子菜单：所有引擎的档位都在列，仅当前引擎的项可选（radio 按引擎+模型勾选）
+        model_items = []
+        for eng, models in VOICE_MODELS.items():
+            for label, name in models:
+                model_items.append(pystray.MenuItem(
+                    f"{asr_engine.engine_label(eng)} · {label}",
+                    self._make_model_action(eng, name), radio=True,
+                    checked=lambda item, e=eng, n=name:
+                    self._current_engine() == e and self.settings.get("voice_model") == n,
+                    enabled=lambda item, e=eng: self._current_engine() == e))
+        # 语言子菜单：各引擎支持的语言都在列（引擎前缀区分），仅当前引擎的项可选，
+        # 避免给引擎塞不认识的语言码（如 Paraformer + 法语）导致静默乱码
+        lang_items = []
+        for eng in asr_engine.ENGINES:
+            for d, code in asr_engine.engine_languages(eng):
+                lang_items.append(pystray.MenuItem(
+                    f"{asr_engine.engine_label(eng)} · {d}",
+                    self._make_lang_action(code), radio=True,
+                    checked=lambda item, e=eng, c=code:
+                    self._current_engine() == e and self.settings.get("language") == c,
+                    enabled=lambda item, e=eng: self._current_engine() == e))
         menu = pystray.Menu(
             pystray.MenuItem(lambda item: self.status_text, action=None, enabled=False),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem("语言", pystray.Menu(*[
-                pystray.MenuItem(d, self._make_lang_action(code), radio=True,
-                                 checked=lambda item, c=code:
-                                 self.settings.get("language") == c)
-                for d, code in LANG_ITEMS])),
+            pystray.MenuItem("语言", pystray.Menu(*lang_items)),
             pystray.MenuItem("输入方式", pystray.Menu(
                 pystray.MenuItem("粘贴（推荐）", self._mode_paste, radio=True,
                                  checked=lambda item: self.settings.get("insert_mode") == "paste"),
                 pystray.MenuItem("逐字键入", self._mode_type, radio=True,
                                  checked=lambda item: self.settings.get("insert_mode") == "type"))),
-            pystray.MenuItem("模型设备", pystray.Menu(
+            pystray.MenuItem("识别引擎", pystray.Menu(*[
+                pystray.MenuItem(asr_engine.engine_label(k),
+                                 self._make_engine_action(k), radio=True,
+                                 checked=lambda item, e=k: self._current_engine() == e)
+                for k in asr_engine.ENGINES])),
+            pystray.MenuItem("识别模型", pystray.Menu(*model_items)),
+            pystray.MenuItem("模型设备（仅 Whisper 引擎）", pystray.Menu(
                 pystray.MenuItem("显卡（快）", self._dev_cuda, radio=True,
-                                 checked=lambda item: self.settings.get("device") == "cuda"),
+                                 checked=lambda item: self.settings.get("device") == "cuda",
+                                 enabled=lambda item: self._current_engine() == "whisper"),
                 pystray.MenuItem("CPU（不占显卡）", self._dev_cpu, radio=True,
-                                 checked=lambda item: self.settings.get("device") == "cpu"))),
-            pystray.MenuItem("识别模型", pystray.Menu(*[
-                pystray.MenuItem(label, self._make_model_action(name), radio=True,
-                                 checked=lambda item, n=name:
-                                 self.settings.get("voice_model", "base") == n)
-                for label, name in VOICE_MODELS])),
+                                 checked=lambda item: self.settings.get("device") == "cpu",
+                                 enabled=lambda item: self._current_engine() == "whisper"))),
             pystray.MenuItem("提示音", self._toggle_beep,
                              checked=lambda item: self.settings.get("beep", True)),
             pystray.MenuItem(lambda item:
@@ -426,7 +486,7 @@ class VoiceInput:
             pystray.MenuItem("退出", self._quit),
         )
         self.icon = pystray.Icon("whisper_voice", self._icon_image((120, 120, 120, 255)),
-                                 "Whisper 语音输入", menu)
+                                 "离线语音输入", menu)
 
     def _make_lang_action(self, code: str):
         def action(icon, item):
@@ -436,15 +496,43 @@ class VoiceInput:
             icon.update_menu()
         return action
 
-    def _make_model_action(self, name: str):
+    def _current_engine(self) -> str:
+        """当前生效引擎：未加载时以设置里的引擎为准。"""
+        return getattr(self, "engine", None) or \
+            str(self.settings.get("engine") or DEFAULT_ENGINE)
+
+    def _make_engine_action(self, engine: str):
         def action(icon, item):
-            self._switch_model(name)
+            if self._current_engine() == engine and self.model is not None:
+                icon.update_menu()
+                return
+            self.settings["engine"] = engine
+            self.settings["voice_model"] = asr_engine.default_model(engine)
+            if not asr_engine.language_supported(engine, self.settings.get("language") or ""):
+                # 新引擎不支持原语言（如粤语切到 Whisper）时回退自动检测
+                self.settings["language"] = ""
+                self._push_status(f"语言已回退自动检测（{asr_engine.engine_label(engine)} 引擎不支持原语言）")
+            save_settings(self.settings)
+            if self.recording:
+                self._end_record("cancel")  # 换引擎时丢弃半截录音
+            if self.model is None:
+                threading.Thread(target=self._load_model, daemon=True).start()
+            else:
+                threading.Thread(target=self._reload_model, daemon=True).start()
             icon.update_menu()
         return action
 
-    def _switch_model(self, name: str):
-        if self.settings.get("voice_model") == name and self.model is not None:
+    def _make_model_action(self, engine: str, name: str):
+        def action(icon, item):
+            self._switch_model(engine, name)
+            icon.update_menu()
+        return action
+
+    def _switch_model(self, engine: str, name: str):
+        if (self._current_engine() == engine
+                and self.settings.get("voice_model") == name and self.model is not None):
             return
+        self.settings["engine"] = engine
         self.settings["voice_model"] = name
         save_settings(self.settings)
         if self.recording:
@@ -455,8 +543,9 @@ class VoiceInput:
             threading.Thread(target=self._reload_model, daemon=True).start()
 
     def _lang_display(self) -> str:
-        return next((d for d, c in LANG_ITEMS if c == self.settings.get("language")),
-                    self.settings.get("language", ""))
+        code = self.settings.get("language")
+        return next((d for d, c in asr_engine.engine_languages(self._current_engine())
+                     if c == code), code or "自动检测")
 
     def _mode_paste(self, icon, item):
         self.settings["insert_mode"] = "paste"

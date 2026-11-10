@@ -21,7 +21,7 @@ echo [4/4] Extracting portable ffmpeg ...
 "%PY%" "%ROOT%fetch_ffmpeg.py" || goto :err
 
 echo.
-echo Setup complete! Smoke test: transcribe.bat samples\jfk.flac --model tiny
+echo Setup complete! Smoke test: transcribe.bat samples\jfk.flac --model tiny --output_dir outputs
 goto :eof
 
 :err

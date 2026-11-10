@@ -1,6 +1,10 @@
 # 核心 ASR（torch 需单独安装 CUDA 版，见 setup.bat / README 安装步骤）
 openai-whisper==20250625
 
+# 扩展 ASR 引擎（SenseVoice / Paraformer，int8 onnx，CPU 实时；
+# 自带 onnxruntime，不依赖 torch）
+sherpa-onnx==2.0.1
+
 # HTTP API 服务（server.py）
 fastapi==0.141.1
 uvicorn[standard]==0.54.0

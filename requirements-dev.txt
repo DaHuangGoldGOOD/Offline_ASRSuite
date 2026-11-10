@@ -1,0 +1,3 @@
+# 开发/测试依赖（不影响运行与打包，PyInstaller 不会把 pytest 收进 exe）
+# 安装: .venv\Scripts\pip install -r requirements-dev.txt
+pytest==8.3.4

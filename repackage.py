@@ -31,8 +31,12 @@ APPS = {
         "args": [
             "--collect-all", "whisper", "--collect-all", "tiktoken",
             "--collect-all", "tkinterdnd2", "--collect-all", "numba",
+            # sherpa_onnx 的原生 DLL（onnxruntime 等）都在 sherpa_onnx 包目录内，
+            # collect-all 一次即可；依赖的 sherpa-onnx-core 发行包不是可导入模块
+            "--collect-all", "sherpa_onnx",
             "--collect-data", "imageio_ffmpeg",
             "--hidden-import", "pr_xml", "--hidden-import", "sub_split",
+            "--hidden-import", "asr_engine",
         ],
     },
     "VoiceInput": {
@@ -41,6 +45,8 @@ APPS = {
             "--collect-all", "whisper", "--collect-all", "tiktoken",
             "--collect-all", "numba", "--collect-all", "pystray",
             "--collect-all", "pynput", "--collect-all", "sounddevice",
+            "--collect-all", "sherpa_onnx",
+            "--hidden-import", "asr_engine",
             "--add-data", "mic.png;.", "--add-data", "background.png;.",
         ],
     },

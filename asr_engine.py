@@ -1,0 +1,767 @@
+"""ASR 引擎适配层。
+
+统一 Whisper / SenseVoice / Paraformer 等本地引擎的模型下载、加载与转写接口，
+对外输出与 openai-whisper 兼容的结果结构::
+
+    {"text": str, "segments": [{"start": float, "end": float, "text": str}], "language": str}
+
+供 whisper.utils.get_writer / sub_split / pr_xml 直接消费，下游代码无需感知引擎差异。
+
+sherpa-onnx 路线说明（sensevoice / paraformer 引擎）：
+- int8 ONNX 模型，CPU 即可实时转写，不依赖 torch；
+- 长音频先经 silero VAD 分段（单段 <=20 秒），段边界作为时间戳来源；
+- SenseVoice 开启 use_itn 自带标点，并可用 token 级时间戳按子句聚合，
+  时间精度优于按字数比例分配；Paraformer 裸输出无标点，转写后由
+  ct-transformer 标点模型补齐（模型包自动一并下载）；
+- 提示词引导（initial_prompt）是 Whisper 专属能力，其他引擎传入时忽略。
+"""
+from __future__ import annotations
+
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import urllib.request
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent
+
+
+def _find_models_dir() -> Path:
+    """优先 ROOT/models，不存在则回退 ROOT.parent/models（与 gui/voice_input 的旧逻辑一致）。"""
+    if (ROOT / "models").exists() or not (ROOT.parent / "models").exists():
+        return ROOT / "models"
+    return ROOT.parent / "models"
+
+
+MODEL_DIR = _find_models_dir()
+
+_HF_MIRROR = "https://hf-mirror.com"
+_GH_RELEASE = "https://github.com/k2-fsa/sherpa-onnx/releases/download"
+
+# 模型来源格式：
+#   {"base": url前缀, "files": [文件名]}          —— 逐文件下载（hf-mirror 散装文件）
+#   {"tarball": url, "members": {成员名: 目标名}} —— 下载 tar.bz2 后按成员 basename 提取
+_VAD_ENTRY = {
+    "dir": "vad",
+    "files": ["silero_vad.onnx"],
+    "sources": [
+        {"base": f"{_GH_RELEASE}/asr-models/", "files": ["silero_vad.onnx"]},
+    ],
+}
+
+_PUNCT_ENTRY = {
+    "dir": "punct-ct-zh-en-int8",
+    "files": ["model.onnx"],
+    "sources": [
+        {"tarball": f"{_GH_RELEASE}/punctuation-models/"
+                    "sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-12-int8.tar.bz2",
+         "members": {"model.onnx": "model.onnx", "model.int8.onnx": "model.onnx"}},
+    ],
+}
+
+# Whisper 模型沿用原 gui.py 的 6 档清单与大小标注
+_WHISPER_SIZES = {
+    "tiny": "75MB", "base": "142MB", "small": "466MB",
+    "medium": "1.5GB", "large-v3-turbo": "1.6GB", "large-v3": "3.1GB",
+}
+
+# 语言支持矩阵：各引擎可指定的语言不同，UI 下拉与 API 校验据此过滤，
+# 避免给引擎塞不认识的语言码导致静默乱码（如 Paraformer + 西班牙语）
+WHISPER_LANGUAGES = [
+    ("自动检测", ""), ("中文", "zh"), ("英语", "en"), ("日语", "ja"),
+    ("韩语", "ko"), ("法语", "fr"), ("德语", "de"), ("西班牙语", "es"),
+    ("俄语", "ru"), ("葡萄牙语", "pt"), ("意大利语", "it"), ("阿拉伯语", "ar"),
+]
+_SENSEVOICE_LANGUAGES = [
+    ("自动检测", ""), ("中文", "zh"), ("英语", "en"),
+    ("日语", "ja"), ("韩语", "ko"), ("粤语", "yue"),
+]
+_PARAFORMER_LANGUAGES = [
+    # Paraformer 是中英双语模型，无语言参数，任何语言码都会被忽略
+    ("中英自动混合（无需选择）", ""),
+]
+
+# Qwen3-ASR 走 30 语 LLM 解码，set_option("language", <英文名>) 按流指定；
+# 这里只暴露与 Whisper 语言栏对齐的常用集，其余语言走自动检测
+_QWEN3_LANG_NAMES = {
+    "zh": "Chinese", "en": "English", "ja": "Japanese", "ko": "Korean",
+    "fr": "French", "de": "German", "es": "Spanish", "ru": "Russian",
+    "pt": "Portuguese", "it": "Italian", "ar": "Arabic",
+}
+_QWEN3_LANGUAGES = [
+    ("自动检测", ""), ("中文", "zh"), ("英语", "en"), ("日语", "ja"),
+    ("韩语", "ko"), ("法语", "fr"), ("德语", "de"), ("西班牙语", "es"),
+    ("俄语", "ru"), ("葡萄牙语", "pt"), ("意大利语", "it"), ("阿拉伯语", "ar"),
+]
+
+ENGINES = {
+    "whisper": {
+        "label": "Whisper",
+        "models": {k: {"label": k, "size": v} for k, v in _WHISPER_SIZES.items()},
+        "languages": WHISPER_LANGUAGES,
+        "supports_prompt": True,
+        "supports_translate": True,
+        "device_options": ("cuda", "cpu"),
+    },
+    "sensevoice": {
+        "label": "SenseVoice",
+        "models": {
+            "2024-07-17": {
+                "label": "中文 (英日韩粤)",
+                "size": "≈240MB",
+                "dir": "sensevoice-2024-07-17",
+                "files": ["model.int8.onnx", "tokens.txt"],
+                "sources": [
+                    {"base": f"{_HF_MIRROR}/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/",
+                     "files": ["model.int8.onnx", "tokens.txt"]},
+                    {"tarball": f"{_GH_RELEASE}/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17.tar.bz2",
+                     "members": {"model.int8.onnx": "model.int8.onnx", "tokens.txt": "tokens.txt"}},
+                ],
+            },
+            "2025-09-09": {
+                "label": "中文 (英日韩粤) 新版",
+                "size": "≈226MB (+65MB 标点)",
+                "dir": "sensevoice-2025-09-09",
+                "files": ["model.int8.onnx", "tokens.txt"],
+                "sources": [
+                    {"base": f"{_HF_MIRROR}/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09/resolve/main/",
+                     "files": ["model.int8.onnx", "tokens.txt"]},
+                    {"tarball": f"{_GH_RELEASE}/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2",
+                     "members": {"model.int8.onnx": "model.int8.onnx", "tokens.txt": "tokens.txt"}},
+                ],
+                # 该变体不内嵌标点/ITN，转写结果需外挂 ct-punc 标点模型补齐
+                "punct": True,
+            },
+        },
+        "supports_prompt": False,
+        "supports_translate": False,
+        "device_options": ("cpu",),
+        "languages": _SENSEVOICE_LANGUAGES,
+    },
+    "paraformer": {
+        "label": "Paraformer",
+        "models": {
+            "zh-2024-03-09": {
+                "label": "中英混合",
+                "size": "≈230MB (+65MB 标点)",
+                "dir": "paraformer-zh-2024-03-09",
+                "files": ["model.int8.onnx", "tokens.txt"],
+                "sources": [
+                    {"base": f"{_HF_MIRROR}/csukuangfj/sherpa-onnx-paraformer-zh-2024-03-09/resolve/main/",
+                     "files": ["model.int8.onnx", "tokens.txt"]},
+                    {"tarball": f"{_GH_RELEASE}/asr-models/sherpa-onnx-paraformer-zh-2024-03-09.tar.bz2",
+                     "members": {"model.int8.onnx": "model.int8.onnx", "tokens.txt": "tokens.txt"}},
+                ],
+            },
+            "zh-small-2024-03-09": {
+                "label": "中英混合 轻量版",
+                "size": "≈78MB (+65MB 标点)",
+                "dir": "paraformer-zh-small-2024-03-09",
+                "files": ["model.int8.onnx", "tokens.txt"],
+                "sources": [
+                    {"base": f"{_HF_MIRROR}/csukuangfj/sherpa-onnx-paraformer-zh-small-2024-03-09/resolve/main/",
+                     "files": ["model.int8.onnx", "tokens.txt"]},
+                    {"tarball": f"{_GH_RELEASE}/asr-models/sherpa-onnx-paraformer-zh-small-2024-03-09.tar.bz2",
+                     "members": {"model.int8.onnx": "model.int8.onnx", "tokens.txt": "tokens.txt"}},
+                ],
+            },
+            "trilingual-zh-cantonese-en": {
+                "label": "中粤英三语",
+                "size": "≈233MB (+65MB 标点)",
+                "dir": "paraformer-trilingual-zh-cantonese-en",
+                "files": ["model.int8.onnx", "tokens.txt"],
+                "sources": [
+                    {"base": f"{_HF_MIRROR}/csukuangfj/sherpa-onnx-paraformer-trilingual-zh-cantonese-en/resolve/main/",
+                     "files": ["model.int8.onnx", "tokens.txt"]},
+                    {"tarball": f"{_GH_RELEASE}/asr-models/sherpa-onnx-paraformer-trilingual-zh-cantonese-en.tar.bz2",
+                     "members": {"model.int8.onnx": "model.int8.onnx", "tokens.txt": "tokens.txt"}},
+                ],
+            },
+            "zh-2025-10-07": {
+                "label": "中英 (川渝方言增强)",
+                "size": "≈227MB (+65MB 标点)",
+                "dir": "paraformer-zh-2025-10-07",
+                "files": ["model.int8.onnx", "tokens.txt"],
+                "sources": [
+                    {"base": f"{_HF_MIRROR}/csukuangfj/sherpa-onnx-paraformer-zh-int8-2025-10-07/resolve/main/",
+                     "files": ["model.int8.onnx", "tokens.txt"]},
+                    {"tarball": f"{_GH_RELEASE}/asr-models/sherpa-onnx-paraformer-zh-int8-2025-10-07.tar.bz2",
+                     "members": {"model.int8.onnx": "model.int8.onnx", "tokens.txt": "tokens.txt"}},
+                ],
+            },
+        },
+        "supports_prompt": False,
+        "supports_translate": False,
+        "device_options": ("cpu",),
+        "languages": _PARAFORMER_LANGUAGES,
+        # 中英双语模型原生自动混合，不消费语言参数：请求里带什么语言码都无害，
+        # 服务端不应因此拒绝请求（保持对 Whisper API 客户端的兼容）
+        "ignores_language": True,
+    },
+    "qwen3": {
+        "label": "Qwen3-ASR",
+        "models": {
+            "0.6B": {
+                "label": "0.6B（30语，LLM纠错）",
+                "size": "≈0.9GB",
+                "dir": "qwen3-asr-0.6B",
+                "files": ["conv_frontend.onnx", "encoder.int8.onnx",
+                          "decoder.int8.onnx", "tokenizer/vocab.json",
+                          "tokenizer/merges.txt"],
+                "sources": [
+                    {"tarball": f"{_GH_RELEASE}/asr-models/"
+                                "sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25.tar.bz2",
+                     "members": {"conv_frontend.onnx": "conv_frontend.onnx",
+                                 "encoder.int8.onnx": "encoder.int8.onnx",
+                                 "encoder.onnx": "encoder.int8.onnx",
+                                 "decoder.int8.onnx": "decoder.int8.onnx",
+                                 "decoder.onnx": "decoder.int8.onnx"},
+                     "dir_members": {"tokenizer/": "tokenizer"}},
+                ],
+            }
+        },
+        # 提示词框映射为逗号分隔热词（hotwords），构造时传入
+        "supports_prompt": True,
+        "supports_translate": False,
+        "device_options": ("cpu",),
+        "languages": _QWEN3_LANGUAGES,
+    },
+}
+
+_DEFAULT_MODEL = {"whisper": "medium", "sensevoice": "2024-07-17",
+                  "paraformer": "zh-2024-03-09", "qwen3": "0.6B"}
+
+# 子句聚合按句末标点切分；句内的逗号等次级标点交给 sub_split 按比例分配
+_CLAUSE_ENDERS = ("。", "！", "？", "；", "!", "?", ";", "…")
+
+
+def engine_label(engine: str) -> str:
+    return ENGINES.get(engine, {}).get("label", engine)
+
+
+def engine_languages(engine: str) -> list[tuple[str, str]]:
+    """引擎支持的语言列表 [(显示名, 语言码)]，语言码 "" 表示自动检测。"""
+    return ENGINES.get(engine, {}).get("languages", [])
+
+
+def language_supported(engine: str, code: str) -> bool:
+    return any(c == code for _, c in engine_languages(engine))
+
+
+def default_model(engine: str) -> str:
+    return _DEFAULT_MODEL[engine]
+
+
+def _file_ok(p: Path) -> bool:
+    """模型文件是否完整。下载器用 .part + 原子改名保证落盘即完整，
+    门槛只需排除极小的残缺文件（如 silero_vad.onnx 仅 0.6MB，
+    用 10MB 门槛会误判不完整导致每次加载都重新下载，断网时加载直接失败）。"""
+    if not p.exists():
+        return False
+    if p.suffix == ".onnx":
+        return p.stat().st_size > 100 * 1024
+    return True
+
+
+def is_downloaded(engine: str, model_key: str) -> bool:
+    """模型文件是否已完整落盘（.part 机制保证出现即完整）。"""
+    if engine == "whisper":
+        p = MODEL_DIR / f"{model_key}.pt"
+        return p.exists() and p.stat().st_size > 10 * (1 << 20)
+    entry = ENGINES[engine]["models"].get(model_key)
+    if not entry:
+        return False
+    d = MODEL_DIR / entry["dir"]
+    return all(_file_ok(d / f) for f in entry["files"])
+
+
+def _has_vad() -> bool:
+    return (MODEL_DIR / _VAD_ENTRY["dir"] / "silero_vad.onnx").exists()
+
+
+def _has_punct() -> bool:
+    return (MODEL_DIR / _PUNCT_ENTRY["dir"] / "model.onnx").exists()
+
+
+def _fetch_range(url: str, start: int, end: int, out_path: Path) -> None:
+    """下载 [start, end] 字节区间到独立分片文件（多连接并行用）。"""
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "OfflineASRSuite/1.0", "Range": f"bytes={start}-{end}"})
+    with urllib.request.urlopen(req, timeout=120) as r, \
+            open(out_path, "wb") as f:
+        while True:
+            chunk = r.read(1 << 20)
+            if not chunk:
+                break
+            f.write(chunk)
+
+
+def _download_file(url: str, dest: Path, progress_cb=None) -> None:
+    """下载到 .part 再原子改名；大文件（>64MB）自动 16 连接分块并行（GitHub
+    Releases 对单连接限速明显，多连接可快一个数量级），失败回退单连接。
+
+    进度经 progress_cb(已下载字节, 总字节或0) 回报。
+    """
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_suffix(dest.suffix + ".part")
+    headers = {"User-Agent": "OfflineASRSuite/1.0"}
+    total = 0
+    try:
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=60) as r:
+            total = int(r.headers.get("Content-Length") or 0)
+    except Exception:
+        total = 0
+
+    if total > (64 << 20):
+        try:
+            _download_parallel(url, part, total, progress_cb)
+            part.replace(dest)
+            return
+        except Exception:  # 并行失败（不支持 Range/网络抖动）回退单连接
+            part.unlink(missing_ok=True)
+
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            done = 0
+            with open(part, "wb") as f:
+                while True:
+                    chunk = r.read(1 << 20)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    done += len(chunk)
+                    if progress_cb:
+                        progress_cb(done, total)
+    except BaseException:
+        part.unlink(missing_ok=True)
+        raise
+    part.replace(dest)
+
+
+def _download_parallel(url: str, part: Path, total: int, progress_cb=None,
+                       n_conn: int = 16) -> None:
+    """16 连接 Range 分块下载，各分片落盘后顺序拼接（先写分片目录再合并）。"""
+    from concurrent.futures import ThreadPoolExecutor
+    import tempfile
+
+    chunk = (total + n_conn - 1) // n_conn
+    with tempfile.TemporaryDirectory(prefix="asr_par_") as tmp:
+        tmp = Path(tmp)
+        done_bytes = [0]
+        lock = threading.Lock()
+
+        def job(i: int) -> None:
+            start = i * chunk
+            end = min(start + chunk - 1, total - 1)
+            _fetch_range(url, start, end, tmp / f"p{i}")
+            with lock:
+                done_bytes[0] += end - start + 1
+                if progress_cb:
+                    progress_cb(done_bytes[0], total)
+
+        with ThreadPoolExecutor(max_workers=n_conn) as ex:
+            list(ex.map(job, range(n_conn)))
+        with open(part, "wb") as out:
+            for i in range(n_conn):
+                with open(tmp / f"p{i}", "rb") as f:
+                    shutil.copyfileobj(f, out, 1 << 20)
+
+
+def _download_from_source(source: dict, entry: dict, progress_cb=None) -> None:
+    """按一种来源把 entry 需要的文件补齐；失败抛异常，由调用方换下一个来源。"""
+    d = MODEL_DIR / entry["dir"]
+    d.mkdir(parents=True, exist_ok=True)
+    if "tarball" in source:
+        members = source["members"]
+        dir_members = source.get("dir_members") or {}  # {"tokenizer/": "tokenizer"}
+        with tempfile.TemporaryDirectory(prefix="asr_dl_") as tmp:
+            tar_path = Path(tmp) / "model.tar.bz2"
+            _download_file(source["tarball"], tar_path, progress_cb)
+            with tarfile.open(tar_path, "r:bz2") as tf:
+                written = set()
+                # 按成员 basename 匹配，兼容打包目录层级差异；
+                # 多个成员名可映射到同一目标文件（如 fp32/int8 二选一）
+                for m in tf.getmembers():
+                    if not m.isfile():
+                        continue
+                    base = Path(m.name).name
+                    dest_dir_root = None
+                    rel = None
+                    for src_prefix, dst_dir in dir_members.items():
+                        norm = m.name.replace("\\", "/")
+                        if norm.startswith(src_prefix):
+                            dest_dir_root, rel = dst_dir, norm[len(src_prefix):]
+                            break
+                    if dest_dir_root is not None:
+                        # 目录成员（如 HF tokenizer 的 vocab.json/merges.txt）
+                        dest = d / dest_dir_root / rel
+                        if not dest.resolve().is_relative_to((d / dest_dir_root).resolve()):
+                            continue  # 防路径穿越
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        with tf.extractfile(m) as src, open(dest, "wb") as out:
+                            shutil.copyfileobj(src, out)
+                        continue
+                    if base in members:
+                        dest_name = members[base]
+                        if dest_name not in written:
+                            with tf.extractfile(m) as src, open(d / dest_name, "wb") as out:
+                                shutil.copyfileobj(src, out)
+                            written.add(dest_name)
+                missing = set(members.values()) - written
+                if missing:
+                    raise RuntimeError(f"压缩包内缺少成员: {', '.join(sorted(missing))}")
+    else:
+        for fname in entry["files"]:
+            dest = d / fname
+            if _file_ok(dest):  # 断点续传式的逐文件补齐
+                continue
+            _download_file(source["base"] + fname, dest, progress_cb)
+
+
+def _ensure_package(entry: dict, progress_cb=None) -> None:
+    d = MODEL_DIR / entry["dir"]
+    if all(_file_ok(d / f) for f in entry["files"]):
+        return
+    last_err: Exception | None = None
+    for source in entry["sources"]:
+        try:
+            _download_from_source(source, entry, progress_cb)
+            return
+        except Exception as e:  # 换下一个来源
+            last_err = e
+    raise RuntimeError(
+        f"模型下载失败，请检查网络后重试（已尝试 {len(entry['sources'])} 个下载源）: {last_err}")
+
+
+def ensure_downloaded(engine: str, model_key: str, progress_cb=None) -> None:
+    """确保引擎所需模型齐备（首次使用自动下载）。sherpa 系引擎会顺带补齐 VAD 与标点模型。"""
+    if engine == "whisper":
+        import whisper  # 延迟导入：sherpa 引擎无需加载 torch
+        if not is_downloaded(engine, model_key):
+            whisper._download(whisper._MODELS[model_key], str(MODEL_DIR), False)
+        return
+    entry = ENGINES[engine]["models"][model_key]
+    _ensure_package(entry, progress_cb)
+    _ensure_package(_VAD_ENTRY, progress_cb)
+    # Paraformer 全系与无内嵌标点的 SenseVoice 变体都需要外挂标点模型
+    if engine == "paraformer" or entry.get("punct"):
+        _ensure_package(_PUNCT_ENTRY, progress_cb)
+
+
+class WhisperEngine:
+    """openai-whisper 的原样包装，保持既有行为（含 fp16 / 提示词 / translate）。"""
+
+    engine = "whisper"
+
+    def __init__(self, model, device: str):
+        self.model = model
+        self.device = device
+
+    def transcribe(self, audio, language=None, initial_prompt=None, task="transcribe",
+                   want_timestamps=True, fast=False):
+        kwargs = dict(language=language or None, task=task,
+                      fp16=(self.device == "cuda"), verbose=None)
+        if initial_prompt:
+            kwargs["initial_prompt"] = initial_prompt
+        if fast:  # 语音输入档：贪心解码、不输出时间戳
+            kwargs.update(beam_size=1, without_timestamps=True)
+        return self.model.transcribe(audio, **kwargs)
+
+
+class SherpaEngine:
+    """sherpa-onnx 离线引擎（SenseVoice / Paraformer）的统一转写管线。"""
+
+    # SenseVoice 支持的语言码（其余语言一律回退自动检测）
+    _SV_LANGS = {"zh", "en", "ja", "ko", "yue"}
+
+    def __init__(self, recognizer, engine: str, punct=None, factory=None, language=""):
+        self.recognizer = recognizer
+        self.engine = engine
+        self.punct = punct  # Paraformer 无标点输出，需外挂标点模型；SenseVoice 为 None
+        self.factory = factory  # 重建识别器的工厂（SenseVoice 换语言 / Qwen3 换热词）
+        self.language = language  # 当前识别器构造时使用的语言码（"" = 自动）
+        self.hotwords = ""  # Qwen3-ASR：当前识别器构造时使用的热词（逗号分隔）
+
+    def _rebuild_for_language(self, language) -> None:
+        """SenseVoice 的 language 是构造参数：请求语言变化时重建识别器（约几秒）。"""
+        target = language if language in self._SV_LANGS else ""
+        if target == self.language or self.factory is None:
+            return
+        try:
+            self.recognizer = self.factory(target)
+            self.language = target
+        except Exception:  # 重建失败沿用现有识别器（自动检测）
+            pass
+
+    def _rebuild_for_hotwords(self, hotwords: str) -> None:
+        """Qwen3-ASR 的热词是构造参数：提示词内容变化时重建识别器。"""
+        if self.engine != "qwen3" or self.factory is None or hotwords == self.hotwords:
+            return
+        try:
+            self.recognizer = self.factory(hotwords)
+            self.hotwords = hotwords
+        except Exception:
+            pass
+
+    def _lang_name(self, language) -> str | None:
+        """语言码 → 每流 set_option 用的名字；仅 Qwen3 支持（英文全名），其余 None。"""
+        if self.engine == "qwen3":
+            return _QWEN3_LANG_NAMES.get(language or "")
+        return None
+
+    def _decode_stream(self, samples: np.ndarray, lang_name: str | None = None):
+        stream = self.recognizer.create_stream()
+        if lang_name:
+            try:
+                stream.set_option("language", lang_name)
+            except Exception:  # 语言名不被接受时退回自动检测
+                pass
+        stream.accept_waveform(16000, samples)
+        self.recognizer.decode_stream(stream)
+        return stream.result
+
+    # ---------- 内部工具 ----------
+
+    def _punctuate(self, text: str) -> str:
+        if self.punct is not None and text:
+            try:
+                text = self.punct.add_punctuation(text)
+            except Exception:  # 标点失败不影响转写主流程
+                pass
+        return text
+
+    def _clause_segments(self, result, offset: float):
+        """用 token 级时间戳把一段文本按句末标点聚合成子句级 segments。
+
+        仅当 tokens 与 timestamps 一一对应、且与 result.text 一致时使用
+        （SenseVoice + use_itn 的情况），否则返回 None 回退到段级边界。
+        """
+        tokens = list(getattr(result, "tokens", None) or [])
+        stamps = list(getattr(result, "timestamps", None) or [])
+        if not tokens or len(tokens) != len(stamps):
+            return None
+        joined = "".join(tokens).replace(" ", "")
+        text = (result.text or "").replace(" ", "")
+        if not joined or abs(len(joined) - len(text)) > max(2, len(text) // 10):
+            return None
+        groups, cur = [], []
+        for tok, ts in zip(tokens, stamps):
+            cur.append((tok, ts))
+            if any(p in tok for p in _CLAUSE_ENDERS):
+                groups.append(cur)
+                cur = []
+        if cur:
+            groups.append(cur)
+        segs = []
+        for g in groups:
+            text_part = "".join(t for t, _ in g).strip()
+            if not text_part:
+                continue
+            segs.append({"start": round(offset + g[0][1], 3),
+                         "end": round(offset + g[-1][1] + 0.06, 3),
+                         "text": text_part})
+        return segs or None
+
+    def _decode_chunk(self, chunk, start_sample: int, group: bool, out: list,
+                      lang_name: str | None = None):
+        chunk = np.asarray(chunk, dtype=np.float32)  # VAD 段的 samples 可能是 list
+        if chunk.size == 0:
+            return
+        result = self._decode_stream(chunk, lang_name)
+        text = (result.text or "").strip()
+        if not text:
+            return
+        offset = start_sample / 16000.0
+        if self.punct is not None:  # Paraformer：先补标点再入段
+            text = self._punctuate(text)
+        if group:
+            segs = self._clause_segments(result, offset)
+            if segs:
+                out.extend(segs)
+                return
+        end = (start_sample + chunk.size) / 16000.0
+        out.append({"start": round(offset, 3), "end": round(end, 3), "text": text})
+
+    def _recognize(self, samples: np.ndarray, want_timestamps: bool,
+                   lang_name: str | None = None):
+        """返回 (segments, lang)。短音频单次解码，长音频经 VAD 分段。"""
+        import sherpa_onnx
+
+        duration = samples.size / 16000.0
+        lang = ""
+        if not want_timestamps and duration <= 30.0 and self.engine != "qwen3":
+            # 语音输入档：整段直接解码，免 VAD 开销
+            # （Qwen3 走 LLM 解码，整段音频会超出 KV cache 预算，必须分块）
+            result = self._decode_stream(samples, lang_name)
+            lang = getattr(result, "lang", "") or ""
+            text = (result.text or "").strip()
+            if self.punct is not None and text:
+                text = self._punctuate(text)
+            segs = []
+            if text:
+                segs.append({"start": 0.0, "end": round(duration, 3), "text": text})
+            return segs, lang
+
+        vad_cfg = sherpa_onnx.VadModelConfig(
+            silero_vad=sherpa_onnx.SileroVadModelConfig(
+                model=str(MODEL_DIR / _VAD_ENTRY["dir"] / "silero_vad.onnx"),
+                threshold=0.5, min_silence_duration=0.4,
+                min_speech_duration=0.25, window_size=512,
+                # Qwen3 的 LLM 解码器有 KV cache 上限，块长留出输出预算
+                max_speech_duration=15.0 if self.engine == "qwen3" else 20.0),
+            sample_rate=16000)
+        vad = sherpa_onnx.VoiceActivityDetector(vad_cfg, buffer_size_in_seconds=120)
+
+        segments: list = []
+        window = 512
+        # token 级子句聚合仅适用于自带标点的 SenseVoice（tokens 里有句末标点）；
+        # 无内嵌标点的变体（外挂标点）走分块路径，与 Paraformer 一致
+        group = (want_timestamps and self.engine == "sensevoice"
+                 and self.punct is None)
+        for i in range(0, samples.size, window):
+            vad.accept_waveform(samples[i:i + window])
+            while not vad.empty():
+                front = vad.front
+                self._decode_chunk(front.samples, front.start, group, segments,
+                                   lang_name)
+                vad.pop()
+        vad.flush()
+        while not vad.empty():
+            front = vad.front
+            self._decode_chunk(front.samples, front.start, group, segments,
+                               lang_name)
+            vad.pop()
+        return segments, lang
+
+    # ---------- 对外接口 ----------
+
+    def transcribe(self, audio, language=None, initial_prompt=None, task="transcribe",
+                   want_timestamps=True, fast=False):
+        if task != "transcribe":
+            raise RuntimeError("当前引擎不支持 translate 任务（仅 Whisper 支持）")
+        lang_name = self._lang_name(language or "")
+        if self.engine == "qwen3":
+            # 提示词框 → 逗号分隔热词（Qwen3 的 context 引导能力）
+            self._rebuild_for_hotwords((initial_prompt or "").strip())
+        else:
+            self._rebuild_for_language(language or "")
+        samples = audio if isinstance(audio, np.ndarray) else _decode_audio(audio)
+        if samples.size == 0:
+            raise RuntimeError("音频解码后无数据，请检查文件是否损坏")
+        segments, detected = self._recognize(samples, want_timestamps, lang_name)
+        full_text = _join_texts(s["text"] for s in segments)
+        # 检测语言优先（SenseVoice 提供 lang），否则沿用请求里的 language
+        return {"text": full_text,
+                "segments": segments,
+                "language": detected or language or "zh"}
+
+
+def _join_texts(texts) -> str:
+    """拼接全文；前段以 ASCII 字符（含句末标点）结尾且后段以 ASCII 字母数字
+    开头时补空格（英文分块边界；中文句号后不加空格）。"""
+    out = ""
+    for t in texts:
+        t = t.strip()
+        if not t:
+            continue
+        if out and out[-1].isascii() and t[0].isascii() and t[0].isalnum():
+            out += " "
+        out += t
+    return out.strip()
+
+
+def _find_ffmpeg() -> str | None:
+    p = shutil.which("ffmpeg")
+    if p:
+        return p
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+
+def _decode_audio(path) -> np.ndarray:
+    """任意音/视频文件 → 16kHz 单声道 float32（ffmpeg 子进程）。"""
+    ff = _find_ffmpeg()
+    if not ff:
+        raise RuntimeError("未找到 ffmpeg，无法解码音频文件")
+    proc = subprocess.run(
+        [ff, "-v", "error", "-i", str(path), "-ac", "1", "-ar", "16000", "-f", "s16le", "-"],
+        capture_output=True)
+    if proc.returncode != 0:
+        err = proc.stderr.decode(errors="replace")[-300:]
+        raise RuntimeError(f"ffmpeg 解码失败: {err}")
+    return np.frombuffer(proc.stdout, dtype=np.int16).astype(np.float32) / 32768.0
+
+
+def _load_punctuator():
+    """加载 ct-transformer 标点模型（Paraformer 全系与无内嵌标点的 SenseVoice 变体共用）。"""
+    import sherpa_onnx
+
+    return sherpa_onnx.OfflinePunctuation(sherpa_onnx.OfflinePunctuationConfig(
+        model=sherpa_onnx.OfflinePunctuationModelConfig(
+            ct_transformer=str(MODEL_DIR / _PUNCT_ENTRY["dir"] / "model.onnx"),
+            num_threads=2)))
+
+
+def load(engine: str, model_key: str, device: str = "cpu", progress_cb=None):
+    """加载引擎模型；sherpa 系模型缺失时先自动下载（进度经 progress_cb 回报）。
+
+    device 仅 Whisper 支持 cuda；sherpa 系当前固定 CPU（int8 已实时）。
+    """
+    if engine not in ENGINES:
+        raise ValueError(f"未知引擎: {engine}")
+    if engine == "whisper":
+        import torch
+        import whisper
+        if device == "cuda" and not torch.cuda.is_available():
+            raise RuntimeError("CUDA 不可用")
+        model = whisper.load_model(model_key, device=device, download_root=str(MODEL_DIR))
+        return WhisperEngine(model, device)
+
+    ensure_downloaded(engine, model_key, progress_cb)
+    import sherpa_onnx
+
+    entry = ENGINES[engine]["models"][model_key]
+    d = MODEL_DIR / entry["dir"]
+    if engine == "sensevoice":
+        def factory(lang: str):
+            return sherpa_onnx.OfflineRecognizer.from_sense_voice(
+                model=str(d / "model.int8.onnx"), tokens=str(d / "tokens.txt"),
+                num_threads=2, use_itn=True, language=lang, provider="cpu")
+
+        rec = factory("")
+        punct = None
+        if entry.get("punct") and _has_punct():  # 无内嵌标点的变体走外挂标点
+            punct = _load_punctuator()
+        return SherpaEngine(rec, engine, punct=punct, factory=factory, language="")
+    if engine == "paraformer":
+        rec = sherpa_onnx.OfflineRecognizer.from_paraformer(
+            paraformer=str(d / "model.int8.onnx"), tokens=str(d / "tokens.txt"),
+            num_threads=2, provider="cpu")
+        punct = _load_punctuator() if _has_punct() else None
+        return SherpaEngine(rec, engine, punct=punct)
+    if engine == "qwen3":
+        def factory(hotwords: str):
+            # max_total_len/max_new_tokens 放宽默认值：VAD 块长 15 秒，
+            # 中文密集语音约需百余输出 token，给 KV cache 留足预算
+            return sherpa_onnx.OfflineRecognizer.from_qwen3_asr(
+                conv_frontend=str(d / "conv_frontend.onnx"),
+                encoder=str(d / "encoder.int8.onnx"),
+                decoder=str(d / "decoder.int8.onnx"),
+                tokenizer=str(d / "tokenizer"),
+                num_threads=2, provider="cpu",
+                max_total_len=1024, max_new_tokens=256,
+                hotwords=hotwords)
+
+        rec = factory("")
+        return SherpaEngine(rec, engine, factory=factory)
+    raise ValueError(f"未知引擎: {engine}")

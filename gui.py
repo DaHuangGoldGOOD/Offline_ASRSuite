@@ -1,8 +1,10 @@
-"""Whisper 批量转写 GUI 工具。
+"""离线语音批量转写 GUI 工具。
 
 启动: start_gui.bat（无控制台窗口）或 .venv\\Scripts\\python.exe gui.py
-功能: 添加音频/视频文件或整个文件夹 -> 选择模型/语言/输出格式/输出目录 -> 批量转写，
+功能: 添加音频/视频文件或整个文件夹 -> 选择引擎/模型/语言/输出格式/输出目录 -> 批量转写，
 每个文件的结果（txt/srt/vtt/tsv/json）写入输出目录，列表中实时显示状态与耗时。
+支持引擎见 asr_engine.ENGINES：Whisper / SenseVoice / Paraformer，输出结构统一由
+适配层转换为 whisper 风格，字幕断句与 PR XML 导出对所有引擎生效。
 """
 import json
 import os
@@ -43,35 +45,19 @@ except Exception:
 os.environ["PATH"] = str(ROOT / "ffmpeg" / "bin") + os.pathsep + os.environ.get("PATH", "")
 
 import torch
-import whisper
-from whisper.utils import get_writer
+from whisper.utils import get_writer  # 依赖已安装的 whisper 包：统一字幕输出格式
 
+import asr_engine  # 本地模块：ASR 引擎适配层（模型下载/加载/统一转写接口）
 import pr_xml  # 本地模块：生成 Premiere 轨道字幕 XML
 import sub_split  # 本地模块：字幕断句
 
 SETTINGS_FILE = ROOT / "gui_settings.json"
 
+MODEL_DIR = asr_engine.MODEL_DIR
 
-def _find_models_dir() -> Path:
-    # 模型目录：exe 旁没有时回退上一级（两个 exe 共用一个发布包的布局）
-    for cand in (ROOT / "models", ROOT.parent / "models"):
-        if cand.is_dir():
-            return cand
-    return ROOT / "models"
-
-
-MODEL_DIR = _find_models_dir()
-
-MODELS = ["tiny", "base", "small", "medium", "large-v3-turbo", "large-v3"]
-MODEL_SIZES = {"tiny": "75MB", "base": "142MB", "small": "466MB",
-               "medium": "1.5GB", "large-v3-turbo": "1.6GB", "large-v3": "3.1GB"}
 PR_FONTS = {"微软雅黑": "Microsoft YaHei", "黑体": "SimHei", "宋体": "SimSun",
             "楷体": "KaiTi", "仿宋": "FangSong"}
-LANGUAGES = [
-    ("自动检测", ""), ("中文", "zh"), ("英语", "en"), ("日语", "ja"),
-    ("韩语", "ko"), ("法语", "fr"), ("德语", "de"), ("西班牙语", "es"),
-    ("俄语", "ru"), ("葡萄牙语", "pt"), ("意大利语", "it"), ("阿拉伯语", "ar"),
-]
+# 语言列表按引擎不同，见 asr_engine.ENGINES[engine]["languages"]（切换引擎时联动刷新）
 FORMATS = [("txt", "txt 纯文本"), ("srt", "srt 字幕"), ("vtt", "vtt 字幕"),
            ("tsv", "tsv 表格"), ("json", "json"), ("prxml", "PR XML (Premiere轨道)")]
 MEDIA_EXTS = {
@@ -88,7 +74,7 @@ ST_SKIPPED = "已跳过"
 
 def load_settings() -> dict:
     defaults = {
-        "model": "medium", "language": "", "task": "transcribe",
+        "engine": "whisper", "model": "medium", "language": "", "task": "transcribe",
         "formats": ["txt", "srt"], "outdir": str(ROOT / "outputs"), "prompt": "",
         "prfps": 25, "prfont": "Microsoft YaHei", "prfontsize": 72,
         "prstroke": 5, "prwidth": 1920, "prheight": 1080, "sub_max": 16,
@@ -103,7 +89,7 @@ def load_settings() -> dict:
 class App:
     def __init__(self, root: tk.Tk):
         self.root = root
-        root.title("Whisper 批量转写")
+        root.title("离线语音批量转写")
         root.minsize(860, 540)
 
         self.model = None
@@ -130,29 +116,46 @@ class App:
 
         row1 = ttk.Frame(opt)
         row1.pack(fill="x", **pad)
+        ttk.Label(row1, text="引擎:").pack(side="left")
+        self._engine_keys = list(asr_engine.ENGINES)
+        self._engine_map = {asr_engine.engine_label(k): k for k in self._engine_keys}
+        self.var_engine = tk.StringVar()
+        self.cmb_engine = ttk.Combobox(row1, textvariable=self.var_engine,
+                                       state="readonly", width=12)
+        self.cmb_engine["values"] = list(self._engine_map)
+        engine = s.get("engine") if s.get("engine") in self._engine_keys else "whisper"
+        self._engine_key = engine
+        self.var_engine.set(asr_engine.engine_label(engine))
+        self.cmb_engine.pack(side="left", padx=(4, 14))
+        self.cmb_engine.bind("<<ComboboxSelected>>", self._on_engine_changed)
+
         ttk.Label(row1, text="模型:").pack(side="left")
         self.var_model = tk.StringVar()
         self._model_map: dict[str, str] = {}  # 显示文案 -> 模型名
         self.cmb_model = ttk.Combobox(row1, textvariable=self.var_model,
                                       state="readonly", width=42)
         self._refresh_model_labels()
-        self._select_model_key(s["model"] if s["model"] in MODELS else "medium")
+        self._select_model_key(s["model"] if s["model"] else
+                               asr_engine.default_model(engine))
         self.cmb_model.pack(side="left", padx=(4, 14))
 
         ttk.Label(row1, text="语言:").pack(side="left")
-        self.cmb_lang = ttk.Combobox(
-            row1, values=[d for d, _ in LANGUAGES], state="readonly", width=10)
+        self.cmb_lang = ttk.Combobox(row1, state="readonly", width=12)
+        langs = asr_engine.engine_languages(self._engine_key)
+        self.cmb_lang["values"] = [d for d, _ in langs]
         self._lang_display = next(
-            (d for d, c in LANGUAGES if c == s.get("language")), "自动检测")
+            (d for d, c in langs if c == s.get("language")), langs[0][0])
         self.cmb_lang.set(self._lang_display)
         self.cmb_lang.pack(side="left", padx=(4, 14))
 
         ttk.Label(row1, text="任务:").pack(side="left")
         self.var_task = tk.StringVar(value=s.get("task", "transcribe"))
-        ttk.Radiobutton(row1, text="转写原文", value="transcribe",
-                        variable=self.var_task).pack(side="left", padx=(4, 2))
-        ttk.Radiobutton(row1, text="翻译成英语", value="translate",
-                        variable=self.var_task).pack(side="left", padx=(2, 0))
+        self.rbtn_transcribe = ttk.Radiobutton(
+            row1, text="转写原文", value="transcribe", variable=self.var_task)
+        self.rbtn_transcribe.pack(side="left", padx=(4, 2))
+        self.rbtn_translate = ttk.Radiobutton(
+            row1, text="翻译成英语", value="translate", variable=self.var_task)
+        self.rbtn_translate.pack(side="left", padx=(2, 0))
 
         row2 = ttk.Frame(opt)
         row2.pack(fill="x", **pad)
@@ -175,9 +178,11 @@ class App:
         row4.pack(fill="x", **pad)
         ttk.Label(row4, text="提示词(可选):").pack(side="left")
         self.var_prompt = tk.StringVar(value=s.get("prompt", ""))
-        ttk.Entry(row4, textvariable=self.var_prompt).pack(
-            side="left", fill="x", expand=True, padx=4)
-        ttk.Label(row4, text="可引导专有名词/标点风格").pack(side="left")
+        self.ent_prompt = ttk.Entry(row4, textvariable=self.var_prompt)
+        self.ent_prompt.pack(side="left", fill="x", expand=True, padx=4)
+        self.lbl_prompt_hint = ttk.Label(row4, text="可引导专有名词/标点风格")
+        self.lbl_prompt_hint.pack(side="left")
+        self._apply_engine_capabilities()  # 非 Whisper 引擎置灰提示词与翻译
 
         # 勾选 PR XML 后显示的参数面板
         self.pr_panel = ttk.LabelFrame(self.root, text="PR XML 字幕参数（导入 Premiere 用）")
@@ -327,10 +332,47 @@ class App:
         return sorted(str(p) for p in Path(d).rglob("*")
                       if p.suffix.lower() in MEDIA_EXTS)
 
-    # ---------------- 模型下拉框 ----------------
+    # ---------------- 引擎与模型下拉框 ----------------
+
+    def _on_engine_changed(self, _event=None):
+        self._engine_key = self._engine_map.get(self.var_engine.get(), "whisper")
+        self._refresh_model_labels()
+        self._select_model_key(asr_engine.default_model(self._engine_key))
+        # 语言列表随引擎联动：原语言不被新引擎支持时回退自动检测
+        langs = asr_engine.engine_languages(self._engine_key)
+        self.cmb_lang["values"] = [d for d, _ in langs]
+        lang_reset = False
+        if self.cmb_lang.get() not in [d for d, _ in langs]:
+            self.cmb_lang.set(langs[0][0])
+            lang_reset = True
+        self._apply_engine_capabilities()
+        if self._engine_key == "whisper":
+            note = "（原语言设置已回退自动检测）" if lang_reset else ""
+            self.lbl_status.config(text=f"已切换到 Whisper 引擎{note}。")
+        else:
+            note = "；原语言设置已回退" if lang_reset else ""
+            self.lbl_status.config(
+                text=f"已切换到 {asr_engine.engine_label(self._engine_key)} 引擎（CPU 转写，"
+                     f"提示词与英译功能仅 Whisper 支持）{note}。")
+
+    def _apply_engine_capabilities(self):
+        """按引擎注册表的能力标志置灰：提示词引导（Whisper/Qwen3 热词）与英译（仅 Whisper）。"""
+        caps = asr_engine.ENGINES[self._engine_key]
+        self.rbtn_translate.config(
+            state="normal" if caps["supports_translate"] else "disabled")
+        self.ent_prompt.config(
+            state="normal" if caps["supports_prompt"] else "disabled")
+        if not caps["supports_prompt"]:
+            self.var_task.set("transcribe")
+            self.lbl_prompt_hint.config(text="仅 Whisper 引擎支持提示词")
+        elif self._engine_key == "qwen3":
+            self.lbl_prompt_hint.config(text="Qwen3 引擎：逗号分隔热词（如：Arc,PTT）")
+        else:
+            self.lbl_prompt_hint.config(text="可引导专有名词/标点风格")
 
     def _select_model_key(self, key: str):
-        self.model_key = key if key in MODELS else "medium"
+        models = asr_engine.ENGINES[self._engine_key]["models"]
+        self.model_key = key if key in models else asr_engine.default_model(self._engine_key)
         for display, k in self._model_map.items():
             if k == self.model_key:
                 self.var_model.set(display)
@@ -340,11 +382,15 @@ class App:
         return self._model_map.get(self.var_model.get(), self.model_key)
 
     def _refresh_model_labels(self):
-        """重建模型下拉项，标出哪些已下载；下载完成后再次调用以刷新标记。"""
+        """按当前引擎重建模型下拉项，标出哪些已下载；下载完成后再次调用以刷新标记。"""
+        engine = self._engine_key
         key = getattr(self, "model_key", None)
-        self._model_map = {model_display(m): m for m in MODELS}
+        if key not in asr_engine.ENGINES[engine]["models"]:
+            key = asr_engine.default_model(engine)
+        self._model_map = {model_display(engine, m): m
+                           for m in asr_engine.ENGINES[engine]["models"]}
         self.cmb_model["values"] = list(self._model_map)
-        self._select_model_key(key or "medium")
+        self._select_model_key(key)
 
     # ---------------- PR XML 参数面板 ----------------
 
@@ -462,8 +508,10 @@ class App:
 
     def _current_settings(self) -> dict:
         st = {
+            "engine": self._engine_key,
             "model": self._selected_model_key(),
-            "language": dict(LANGUAGES).get(self.cmb_lang.get(), ""),
+            "language": dict(asr_engine.engine_languages(self._engine_key)).get(
+                self.cmb_lang.get(), ""),
             "task": self.var_task.get(),
             "formats": [k for k, v in self.var_fmt.items() if v.get()],
             "outdir": self.var_outdir.get(),
@@ -497,8 +545,12 @@ class App:
             self._set_row(i, status=ST_PENDING)
         self.stop_event.clear()
         self._set_running_ui(True, len(pending))
-        self.lbl_status.config(
-            text="准备中..." if torch.cuda.is_available() else "警告: 未检测到 CUDA，将使用 CPU（速度慢）。")
+        if st["engine"] == "whisper":
+            status = "准备中..." if torch.cuda.is_available() else \
+                "警告: 未检测到 CUDA，将使用 CPU（速度慢）。"
+        else:
+            status = f"准备中（{asr_engine.engine_label(st['engine'])}，CPU 转写）..."
+        self.lbl_status.config(text=status)
         self.worker = threading.Thread(
             target=self._work, args=(st, pending, len(pending)), daemon=True)
         self.worker.start()
@@ -513,7 +565,7 @@ class App:
                   self.btn_clear, self.btn_start):
             b.config(state=state)
         self.btn_stop.config(state="normal" if running else "disabled")
-        for w in (self.cmb_model, self.cmb_lang, self.cmb_prfps,
+        for w in (self.cmb_engine, self.cmb_model, self.cmb_lang, self.cmb_prfps,
                   self.cmb_prfont, self.cmb_prpreset):
             w.config(state="disabled" if running else "readonly")
         for w in (self.spn_prsize, self.spn_prstroke, self.spn_prwidth,
@@ -536,22 +588,38 @@ class App:
 
     def _work(self, st: dict, pending: list[tuple[int, str]], total: int):
         q = self.msg_q
-        device = "cuda" if torch.cuda.is_available() else "cpu"
+        engine = st["engine"]
         done = 0
         try:
-            if self.loaded_model_name != st["model"] or self.model is None:
-                q.put(("status", f"正在加载模型 {st['model']}（首次使用需下载，请耐心等待）..."))
+            model_key = st["model"]
+            if self.loaded_model_name != (engine, model_key) or self.model is None:
+                q.put(("status", f"正在加载 {asr_engine.engine_label(engine)} "
+                                 f"模型 {model_key}（首次使用需下载，请耐心等待）..."))
                 self.model = None
-                if device == "cuda":
-                    torch.cuda.empty_cache()
+
+                def download_progress(done_bytes: int, total_bytes: int):
+                    if total_bytes:
+                        q.put(("status", f"正在下载模型... "
+                                         f"{done_bytes / (1 << 20):.0f}MB / "
+                                         f"{total_bytes / (1 << 20):.0f}MB"))
+                    else:
+                        q.put(("status", f"正在下载模型... {done_bytes / (1 << 20):.0f}MB"))
+
                 try:
-                    self.model = whisper.load_model(
-                        st["model"], device=device, download_root=str(MODEL_DIR))
+                    if engine == "whisper":
+                        device = "cuda" if torch.cuda.is_available() else "cpu"
+                        if device == "cuda":
+                            torch.cuda.empty_cache()
+                        self.model = asr_engine.load(engine, model_key, device=device)
+                    else:
+                        self.model = asr_engine.load(engine, model_key, device="cpu",
+                                                     progress_cb=download_progress)
                 except Exception as e:
                     q.put(("model_fail", str(e)))
                     return
-                self.loaded_model_name = st["model"]
-                q.put(("status", f"模型 {st['model']} 加载完成（{device}），开始转写..."))
+                self.loaded_model_name = (engine, model_key)
+                q.put(("status", f"{asr_engine.engine_label(engine)} 模型 {model_key} "
+                                 "加载完成，开始转写..."))
 
             outdir = Path(st["outdir"])
             used_bases: set[str] = set()
@@ -565,13 +633,13 @@ class App:
                 q.put(("file_start", idx))
                 t0 = time.time()
                 try:
+                    # 适配层统一输出 whisper 风格 result（text/segments/language），
+                    # fp16、提示词、CPU 回退等引擎差异都在 asr_engine 内部处理
                     result = self.model.transcribe(
                         path,
                         language=st["language"] or None,
                         task=st["task"],
-                        fp16=(device == "cuda"),
                         initial_prompt=st["prompt"] or None,
-                        verbose=None,
                     )
                     base = Path(path).stem
                     exts = ["xml" if f == "prxml" else f for f in st["formats"]]
@@ -697,13 +765,19 @@ def human_size(n: float) -> str:
     return f"{n / (1 << 30):.1f}GB" if n >= (1 << 30) else f"{n / (1 << 20):.0f}MB"
 
 
-def model_display(key: str) -> str:
+def model_display(engine: str, key: str) -> str:
     """模型在下拉框里的显示文案：标出是否已下载及大小。"""
-    path = MODEL_DIR / f"{key}.pt"
-    # whisper 下载时直接写最终文件名（无 .part），用 10MB 门槛排除下载到一半的残缺文件
-    if path.exists() and path.stat().st_size > 10 * (1 << 20):
-        return f"✓ {key}  已下载（{human_size(path.stat().st_size)}）"
-    return f"{key}  未下载（约{MODEL_SIZES.get(key, '?')}，选中后首次使用时自动下载）"
+    info = asr_engine.ENGINES[engine]["models"].get(key, {})
+    label = info.get("label", key)
+    if asr_engine.is_downloaded(engine, key):
+        size = info.get("size", "")
+        if engine == "whisper":
+            # whisper 下载时直接写最终文件名（无 .part），展示实际文件大小
+            path = MODEL_DIR / f"{key}.pt"
+            size = human_size(path.stat().st_size)
+        return f"✓ {label}  已下载（{size}）"
+    return (f"{label}  未下载（约{info.get('size', '?')}，"
+            "选中后首次使用时自动下载）")
 
 
 def main():

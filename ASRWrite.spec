@@ -2,7 +2,7 @@
 from PyInstaller.utils.hooks import collect_data_files
 from PyInstaller.utils.hooks import collect_all
 
-datas = []
+datas = [('D:/Programs/Offline_ASRSuite/.venv/Lib/site-packages/tkinterdnd2/tkdnd', 'tkinterdnd2/tkdnd')]
 binaries = []
 hiddenimports = ['pr_xml', 'sub_split', 'asr_engine']
 datas += collect_data_files('imageio_ffmpeg')
@@ -14,7 +14,6 @@ tmp_ret = collect_all('tkinterdnd2')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 tmp_ret = collect_all('numba')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
-# sherpa_onnx 的原生 DLL 都在包目录内，collect-all 一次即可
 tmp_ret = collect_all('sherpa_onnx')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 

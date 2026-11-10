@@ -16,6 +16,9 @@ from PIL import Image, ImageChops, ImageTk
 WS_EX_NOACTIVATE = 0x08000000
 WS_EX_TOOLWINDOW = 0x00000080  # 不出现在任务栏/Alt+Tab
 GWL_EXSTYLE = -20
+HWND_TOPMOST = -1  # 置顶带；作为 HWND 参数传 -1
+# SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE：只改 z 序，不动位置也不抢焦点
+SWP_TOPMOST_FLAGS = 0x0001 | 0x0002 | 0x0010
 
 BUTTON_SIZE = 40
 STATE_TEXT = {"loading": "加载模型...", "idle": "点击说话",
@@ -180,10 +183,11 @@ class FloatingBar:
     # ---------- 不抢焦点 ----------
 
     def _sample_fg(self):
-        """每 0.5s：补齐 NOACTIVATE 样式（自愈）+ 记录最近的前台窗口，
+        """每 0.5s：补齐 NOACTIVATE 样式与置顶（自愈）+ 记录最近的前台窗口，
         作为点击后还原焦点的目标。"""
         try:
             self._ensure_noactivate()
+            self._ensure_topmost()
             fg = ctypes.windll.user32.GetForegroundWindow()
             if fg and fg != self.hwnd and fg != self.root.winfo_id():
                 self._last_fg = fg
@@ -210,6 +214,17 @@ class FloatingBar:
             u.SetWindowLongPtrW(hwnd, GWL_EXSTYLE,
                                 style | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
         self.hwnd = hwnd
+
+    def _ensure_topmost(self):
+        """置顶会被系统降级（其他 topmost 窗口后来居上、UAC 提升边界、窗口
+        重建等），与 NOACTIVATE 一样周期性补设；SWP_NOACTIVATE 保证不抢焦点。"""
+        u = ctypes.windll.user32
+        u.SetWindowPos.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
+                                   ctypes.c_int, ctypes.c_int,
+                                   ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+        u.SetWindowPos.restype = ctypes.c_bool
+        u.SetWindowPos(self.hwnd, ctypes.c_void_p(HWND_TOPMOST & 0xFFFFFFFFFFFFFFFF),
+                       0, 0, 0, 0, SWP_TOPMOST_FLAGS)
 
     # ---------- 拖动 ----------
 

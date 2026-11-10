@@ -142,6 +142,7 @@ class VoiceInput:
         self.fw = None  # FloatingBar，由 run() 创建
         self.ui_q: queue.Queue = queue.Queue()
         self._pynput = None
+        self._prefetch_lock = threading.Lock()  # 防止多次加载模型并发预取
         self.status_text = "正在启动..."  # 托盘菜单首行的动态标签
 
     # ---------- UI 事件（悬浮窗在主线程 Tk，跨线程用队列）----------
@@ -220,15 +221,23 @@ class VoiceInput:
             threading.Thread(target=self._prefetch_models, daemon=True).start()
 
     def _prefetch_models(self):
-        """首次使用时后台补齐批量转写用的 Whisper medium 模型（已存在则跳过）。"""
-        if asr_engine.is_downloaded("whisper", "medium"):
-            return
+        """首次使用时后台补齐批量转写用的 Whisper medium 模型（已存在则跳过）。
+
+        进度只写日志、不推悬浮窗状态：预取与当前引擎无关，若推送会长时间
+        覆盖"就绪（引擎 · 设备）"提示，让用户误以为识别还没准备好。
+        加锁防止每次切换模型都新起一个预取线程重复下载。"""
+        if not self._prefetch_lock.acquire(blocking=False):
+            return  # 已有预取在跑
         try:
-            self._push_status("后台下载 medium 模型（批量转写用，约1.5GB，不影响语音输入）...")
+            if asr_engine.is_downloaded("whisper", "medium"):
+                return
+            print("[voice_input] 后台下载 medium 模型（批量转写用，约1.5GB，不影响语音输入）...")
             asr_engine.ensure_downloaded("whisper", "medium")
-            self._push_status("medium 模型已就绪（批量转写可直接使用）")
+            print("[voice_input] medium 模型已就绪（批量转写可直接使用）")
         except Exception as e:
             print(f"[voice_input] medium 预下载失败: {e}")
+        finally:
+            self._prefetch_lock.release()
 
     def _switch_device(self, device: str):
         if self._current_engine() != "whisper":

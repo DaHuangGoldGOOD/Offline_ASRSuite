@@ -25,6 +25,12 @@ ROOT = Path(__file__).parent
 PYI = ROOT / ".venv" / "Scripts" / "python.exe"
 SUITE = ROOT / "dist" / "WhisperSuite"
 
+# tkinterdnd2 的 tkdnd 二进制目录：新版 PyInstaller 的 collect_all 收不齐它，
+# 必须显式 --add-data；两个 app 都带上，保证共用 _internal 时两边都可用
+_TKDND_DIR = PYI.parent.parent / "Lib" / "site-packages" / "tkinterdnd2" / "tkdnd"
+_TKDND_ARGS = (["--add-data", f"{_TKDND_DIR};tkinterdnd2/tkdnd"]
+               if _TKDND_DIR.is_dir() else [])
+
 APPS = {
     "ASRWrite": {
         "entry": "gui.py",
@@ -37,6 +43,7 @@ APPS = {
             "--collect-data", "imageio_ffmpeg",
             "--hidden-import", "pr_xml", "--hidden-import", "sub_split",
             "--hidden-import", "asr_engine",
+            *_TKDND_ARGS,
         ],
     },
     "VoiceInput": {
@@ -46,7 +53,11 @@ APPS = {
             "--collect-all", "numba", "--collect-all", "pystray",
             "--collect-all", "pynput", "--collect-all", "sounddevice",
             "--collect-all", "sherpa_onnx",
+            # 发布目录两个 exe 共用 _internal（部署时后者覆盖前者），
+            # 因此 VoiceInput 也要收 tkinterdnd2，保证运行库是全量超集
+            "--collect-all", "tkinterdnd2",
             "--hidden-import", "asr_engine",
+            *_TKDND_ARGS,
             "--add-data", "mic.png;.", "--add-data", "background.png;.",
         ],
     },
@@ -85,13 +96,18 @@ def deploy(name: str, with_runtime: bool):
 
 def main():
     parser = argparse.ArgumentParser(description="增量打包 WhisperSuite 的 exe（只换程序本体）")
-    parser.add_argument("apps", nargs="*", choices=[*APPS.keys()],
+    # 不用 choices：argparse 在 nargs="*" + choices + 缺省参数时会把空列表
+    # 拿去校验报 invalid choice，手工校验更稳
+    parser.add_argument("apps", nargs="*",
                         help="要打包的程序，缺省为全部")
     parser.add_argument("--with-runtime", action="store_true",
                         help="连 _internal 运行库一起覆盖（依赖有变化时用）")
     parser.add_argument("--clean", action="store_true",
                         help="清空 PyInstaller 缓存完整重建")
     args = parser.parse_args()
+    bad = [a for a in args.apps if a not in APPS]
+    if bad:
+        parser.error(f"未知程序 {', '.join(bad)}，可选: {' / '.join(APPS)}")
     if not PYI.is_file():
         raise SystemExit("未找到 .venv，请先运行 setup.bat")
     names = args.apps or list(APPS)

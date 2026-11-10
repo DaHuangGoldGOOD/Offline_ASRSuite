@@ -781,7 +781,14 @@ def model_display(engine: str, key: str) -> str:
 
 
 def main():
-    root = TkinterDnD.Tk() if TkinterDnD else tk.Tk()
+    if TkinterDnD:
+        try:
+            root = TkinterDnD.Tk()
+        except Exception:  # tkdnd 库缺失/加载失败时降级为普通窗口（只损失拖拽）
+            print("[gui] tkdnd 加载失败，拖拽不可用，改用普通窗口")
+            root = tk.Tk()
+    else:
+        root = tk.Tk()
     try:
         ttk.Style().theme_use("vista")
     except tk.TclError:

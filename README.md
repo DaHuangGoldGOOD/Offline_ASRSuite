@@ -125,7 +125,13 @@ Whisper 档位参考（GPU）：
 - **提示词按引擎生效**：Whisper 用 conditioning 引导标点与专有名词；Qwen3-ASR 把提示词框内容当作**逗号分隔热词**（如填 `Arc,PTT` 会强化这两个词的识别）；其余引擎忽略
 - 「翻译成英语」是 Whisper 专属能力，其他引擎下相关控件会置灰
 - HTTP API 对不支持的语言码直接返回 400 并列出支持的语言
-- Qwen3-ASR 是 LLM 解码（CPU 上速度约为 SenseVoice 的几分之一），追求速度用 SenseVoice，追求精度用 Qwen3-ASR；GPU 加速需另行安装 sherpa-onnx 的 CUDA 版 wheel（见其 GitHub Releases，PyPI 只有 CPU 版）
+- Qwen3-ASR 是 LLM 解码（CPU 上速度约为 SenseVoice 的几分之一），追求速度用 SenseVoice，追求精度用 Qwen3-ASR
+
+## GPU 加速
+
+**Whisper 引擎**：安装 CUDA 版 PyTorch（`setup.bat` 默认就是 CUDA 版）后自动用 GPU。
+
+**SenseVoice / Paraformer / Qwen3-ASR：固定 CPU，这是有意为之。** 我们实测过 sherpa-onnx 官方的 CUDA 运行库（v2.0.1，onnxruntime 1.28 CUDA EP，RTX 4060 + 最新驱动）：Paraformer 在 GPU 上**输出错误内容**（attention 内核 broadcast 错误）、SenseVoice 比慢 55% 且输出漂移、Qwen3-ASR 慢一倍——三个模型全都不适合走这条路线。int8 模型在 CPU 上本来就实时（SenseVoice 转写 17 秒音频只要 0.6 秒），没有 GPU 化的必要。仓库保留 `apply_gpu_runtime.py` 实验工具与适配层的 opt-in 通道，供未来 onnxruntime 修复后复测，**当前请勿在生产上启用**。
 
 ## 打包成免安装 EXE（可选）
 

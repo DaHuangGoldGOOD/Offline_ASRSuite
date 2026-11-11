@@ -43,10 +43,12 @@ async def lifespan(_: FastAPI):
     state["engine"] = engine
     if not state["model_name"]:
         state["model_name"] = asr_engine.default_model(engine)
-    if engine == "whisper" and not torch.cuda.is_available():
-        state["device"] = "cpu"
+    if engine == "whisper":
+        if not torch.cuda.is_available():
+            state["device"] = "cpu"
     else:
-        state["device"] = state["device"] if engine == "whisper" else "cpu"
+        # sherpa 系固定 CPU（其 CUDA EP 有正确性问题，见 README「GPU 加速」）
+        state["device"] = "cpu"
     print(f"Loading {asr_engine.engine_label(engine)} model "
           f"'{state['model_name']}' on {state['device']} ...")
     state["model"] = asr_engine.load(
@@ -56,6 +58,8 @@ async def lifespan(_: FastAPI):
             + (f" / {total / (1 << 20):.0f}MB" if total else ""))
     )
     print("Model ready. Interactive API docs at /docs")
+    # 实际生效的后端（sherpa 系请求 cuda 失败会回退 cpu）
+    state["device"] = getattr(state["model"], "provider", state["device"])
     yield
 
 

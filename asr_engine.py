@@ -17,6 +17,7 @@ sherpa-onnx 路线说明（sensevoice / paraformer 引擎）：
 """
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -253,6 +254,28 @@ def language_supported(engine: str, code: str) -> bool:
     return any(c == code for _, c in engine_languages(engine))
 
 
+def has_cuda_driver() -> bool:
+    """机器上是否有 NVIDIA 驱动（nvcuda.dll 随驱动安装，与 torch 无关）。
+
+    作为 sherpa 系引擎尝试 CUDA provider 的开关：有驱动才值得尝试，
+    运行库（onnxruntime CUDA 版）缺不缺由 load() 的回退逻辑兜底。
+    """
+    try:
+        import ctypes
+        ctypes.WinDLL("nvcuda.dll")
+        return True
+    except OSError:
+        return False
+
+
+def _sherpa_cuda_ready(lib_dir: Path) -> bool:
+    """CUDA 运行库是否已叠加且依赖齐备（CUDA 版 onnxruntime + cuBLAS/cuDNN
+    DLL 同目录）。不齐备时不请求 cuda——sherpa 的 C++ 层会静默回退 CPU，
+    请求了也拿不到 GPU，还刷一屏 ORT 报错。"""
+    needed = ("onnxruntime_providers_cuda.dll", "cublasLt64_12.dll", "cudnn64_9.dll")
+    return all((lib_dir / n).exists() for n in needed)
+
+
 def default_model(engine: str) -> str:
     return _DEFAULT_MODEL[engine]
 
@@ -481,13 +504,15 @@ class SherpaEngine:
     # SenseVoice 支持的语言码（其余语言一律回退自动检测）
     _SV_LANGS = {"zh", "en", "ja", "ko", "yue"}
 
-    def __init__(self, recognizer, engine: str, punct=None, factory=None, language=""):
+    def __init__(self, recognizer, engine: str, punct=None, factory=None, language="",
+                 provider="cpu"):
         self.recognizer = recognizer
         self.engine = engine
         self.punct = punct  # Paraformer 无标点输出，需外挂标点模型；SenseVoice 为 None
         self.factory = factory  # 重建识别器的工厂（SenseVoice 换语言 / Qwen3 换热词）
         self.language = language  # 当前识别器构造时使用的语言码（"" = 自动）
         self.hotwords = ""  # Qwen3-ASR：当前识别器构造时使用的热词（逗号分隔）
+        self.provider = provider  # 实际生效的执行后端（请求 cuda 失败会回退 "cpu"）
 
     def _rebuild_for_language(self, language) -> None:
         """SenseVoice 的 language 是构造参数：请求语言变化时重建识别器（约几秒）。"""
@@ -715,7 +740,10 @@ def _load_punctuator():
 def load(engine: str, model_key: str, device: str = "cpu", progress_cb=None):
     """加载引擎模型；sherpa 系模型缺失时先自动下载（进度经 progress_cb 回报）。
 
-    device 仅 Whisper 支持 cuda；sherpa 系当前固定 CPU（int8 已实时）。
+    ⚠️ sherpa 系的 device="cuda" 是实验通道（apply_gpu_runtime.py 叠加官方
+    CUDA 运行库后可用）：实测 ORT 1.28 的 CUDA EP 对这三个模型有正确性/性能
+    问题（Paraformer GPU 输出错误、SenseVoice/Qwen3 反而更慢），入口层一律
+    固定 CPU，不要在生产上启用。Whisper 仅在 CUDA torch 可用时生效。
     """
     if engine not in ENGINES:
         raise ValueError(f"未知引擎: {engine}")
@@ -732,25 +760,65 @@ def load(engine: str, model_key: str, device: str = "cpu", progress_cb=None):
 
     entry = ENGINES[engine]["models"][model_key]
     d = MODEL_DIR / entry["dir"]
+    # 有 NVIDIA 驱动 + CUDA 运行库叠加齐备才真正请求 cuda；
+    # sherpa C++ 层对 CUDA 失败是"静默回退 CPU"，靠请求前的完整性检查保证
+    # provider 字段名实相符（缺失时的 ORT 报错也不刷屏）
+    lib_dir = Path(sherpa_onnx.__file__).parent / "lib"
+    # CUDA 版运行库的依赖（cudnn/cublas 等）也在这个目录里，但 ORT 内部
+    # LoadLibrary 走标准搜索链（exe 目录/system32/PATH）找不到它：
+    # add_dll_directory 只对带 USER_DIRS 标志的加载生效，而 cudnn 9 的
+    # shim 用普通 LoadLibrary 加载子模块——所以两个手段都用上：
+    # 注册目录 + 把目录前置进 PATH（传统搜索链兜底）
+    if lib_dir.is_dir():
+        try:
+            os.add_dll_directory(str(lib_dir))
+        except (OSError, AttributeError):
+            pass
+        if str(lib_dir) not in os.environ.get("PATH", ""):
+            os.environ["PATH"] = str(lib_dir) + os.pathsep + os.environ.get("PATH", "")
+    if device == "cuda" and has_cuda_driver() and _sherpa_cuda_ready(lib_dir):
+        provider = "cuda"
+    else:
+        provider = "cpu"
+        if device == "cuda":
+            print("[asr_engine] CUDA 运行库未叠加或依赖不齐，使用 CPU"
+                  "（见 README「GPU 加速」/ apply_gpu_runtime.py）")
+
+    def _create(make_once):
+        """按 provider 创建识别器；请求 CUDA 但运行时不可用（缺 CUDA 版
+        onnxruntime / cuDNN 等）时回退 CPU。"""
+        nonlocal provider
+        try:
+            return make_once(provider)
+        except Exception as e:
+            if provider != "cuda":
+                raise
+            print(f"[asr_engine] CUDA provider 不可用，回退 CPU（{e}）")
+            provider = "cpu"
+            return make_once("cpu")
+
     if engine == "sensevoice":
-        def factory(lang: str):
+        def factory(lang: str, prov: str | None = None):
+            # prov 缺省读外层 provider：CUDA 回退后，后续换语言重建也走 CPU
             return sherpa_onnx.OfflineRecognizer.from_sense_voice(
                 model=str(d / "model.int8.onnx"), tokens=str(d / "tokens.txt"),
-                num_threads=2, use_itn=True, language=lang, provider="cpu")
+                num_threads=2, use_itn=True, language=lang,
+                provider=prov or provider)
 
-        rec = factory("")
+        rec = _create(lambda p: factory("", p))
         punct = None
         if entry.get("punct") and _has_punct():  # 无内嵌标点的变体走外挂标点
             punct = _load_punctuator()
-        return SherpaEngine(rec, engine, punct=punct, factory=factory, language="")
+        return SherpaEngine(rec, engine, punct=punct, factory=factory,
+                            language="", provider=provider)
     if engine == "paraformer":
-        rec = sherpa_onnx.OfflineRecognizer.from_paraformer(
+        rec = _create(lambda p: sherpa_onnx.OfflineRecognizer.from_paraformer(
             paraformer=str(d / "model.int8.onnx"), tokens=str(d / "tokens.txt"),
-            num_threads=2, provider="cpu")
+            num_threads=2, provider=p))
         punct = _load_punctuator() if _has_punct() else None
-        return SherpaEngine(rec, engine, punct=punct)
+        return SherpaEngine(rec, engine, punct=punct, provider=provider)
     if engine == "qwen3":
-        def factory(hotwords: str):
+        def factory(hotwords: str, prov: str | None = None):
             # max_total_len/max_new_tokens 放宽默认值：VAD 块长 15 秒，
             # 中文密集语音约需百余输出 token，给 KV cache 留足预算
             return sherpa_onnx.OfflineRecognizer.from_qwen3_asr(
@@ -758,10 +826,10 @@ def load(engine: str, model_key: str, device: str = "cpu", progress_cb=None):
                 encoder=str(d / "encoder.int8.onnx"),
                 decoder=str(d / "decoder.int8.onnx"),
                 tokenizer=str(d / "tokenizer"),
-                num_threads=2, provider="cpu",
+                num_threads=2, provider=prov or provider,
                 max_total_len=1024, max_new_tokens=256,
                 hotwords=hotwords)
 
-        rec = factory("")
-        return SherpaEngine(rec, engine, factory=factory)
+        rec = _create(lambda p: factory("", p))
+        return SherpaEngine(rec, engine, factory=factory, provider=provider)
     raise ValueError(f"未知引擎: {engine}")

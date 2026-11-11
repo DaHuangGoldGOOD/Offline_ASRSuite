@@ -189,7 +189,7 @@ class VoiceInput:
             candidates = [d for d in dict.fromkeys((want, "cpu"))
                           if d != "cuda" or torch.cuda.is_available()]
         else:
-            candidates = ["cpu"]  # sherpa 系 int8 模型 CPU 即实时，不占显存
+            candidates = ["cpu"]  # sherpa 系固定 CPU（其 CUDA EP 有正确性问题，见 README）
         self.model = None
 
         def download_progress(done_bytes: int, total_bytes: int):

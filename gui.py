@@ -612,7 +612,10 @@ class App:
                             torch.cuda.empty_cache()
                         self.model = asr_engine.load(engine, model_key, device=device)
                     else:
-                        self.model = asr_engine.load(engine, model_key, device="cpu",
+                        # sherpa 系固定 CPU：实测其 CUDA EP 对这三个模型有
+                        # 正确性/性能问题（见 README「GPU 加速」），不启用
+                        device = "cpu"
+                        self.model = asr_engine.load(engine, model_key, device=device,
                                                      progress_cb=download_progress)
                 except Exception as e:
                     q.put(("model_fail", str(e)))

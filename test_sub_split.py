@@ -105,3 +105,15 @@ if __name__ == "__main__":
             print(f"FAIL {_name}: {_e}")
     print(f"\n{len(_tests) - _failed}/{len(_tests)} passed")
     raise SystemExit(1 if _failed else 0)
+
+
+def test_time_colon_not_split():
+    # 时间 12:30 不从冒号处拆成两条（历史已知边界）
+    assert split_text("会议定在12:30开始，请准时参加。") == [
+        "会议定在12:30开始，", "请准时参加。"]
+
+
+def test_score_colon_not_split():
+    # 比分 3:2 同理
+    assert split_text("双方比分是3:2领先，后面的比赛非常精彩。") == [
+        "双方比分是3:2领先，", "后面的比赛非常精彩。"]

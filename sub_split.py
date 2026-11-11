@@ -24,11 +24,11 @@ def _pieces(text: str, pattern: re.Pattern) -> list[str]:
 
 
 def _protect_numbers(parts: list[str]) -> list[str]:
-    """标点夹在数字中间时（1,000 / 3.5）不拆，把碎片拼回去。"""
+    """标点夹在数字中间时（1,000 / 3.5 / 12:30 / 3:2）不拆，把碎片拼回去。"""
     out = []
     for p in parts:
-        if out and p[:1].isdigit() and out[-1][-1:] in (".", ","):
-            out[-1] += p  # 3.5 / 1,000 的前半
+        if out and p[:1].isdigit() and out[-1][-1:] in (".", ",", ":", "："):
+            out[-1] += p  # 3.5 / 1,000 / 12:30 的前半
         elif out and out[-1][-1:].isdigit() and p[:1].isdigit():
             out[-1] += p
         else:

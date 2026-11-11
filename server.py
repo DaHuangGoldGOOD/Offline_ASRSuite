@@ -28,7 +28,7 @@ TEXT_FORMATS = ("txt", "srt", "vtt", "tsv")
 
 state = {
     "model": None,
-    "engine": os.environ.get("ASR_ENGINE", "whisper"),
+    "engine": os.environ.get("ASR_ENGINE", "sensevoice"),
     "model_name": os.environ.get("WHISPER_MODEL", ""),
     "device": "cuda" if asr_engine.whisper_cuda_available() else "cpu",
     "lock": threading.Lock(),  # 模型不支持并发推理，串行处理请求
@@ -188,7 +188,7 @@ def main():
     parser = argparse.ArgumentParser(description="离线 ASR HTTP 服务")
     parser.add_argument(
         "--engine",
-        default=os.environ.get("ASR_ENGINE", "whisper"),
+        default=os.environ.get("ASR_ENGINE", "sensevoice"),
         help=f"识别引擎: {'/'.join(asr_engine.ENGINES)}，默认 whisper（env: ASR_ENGINE）",
     )
     parser.add_argument(

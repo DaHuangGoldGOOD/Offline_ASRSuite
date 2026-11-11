@@ -72,7 +72,9 @@ ST_SKIPPED = "已跳过"
 
 def load_settings() -> dict:
     defaults = {
-        "engine": "whisper", "model": "medium", "language": "", "task": "transcribe",
+        # 默认引擎与发布包内置模型一致（SenseVoice）：开箱即用、离线可用；
+        # model 留空 = 取该引擎的默认档（见 _build_ui / asr_engine.default_model）
+        "engine": "sensevoice", "model": "", "language": "", "task": "transcribe",
         "formats": ["txt", "srt"], "outdir": str(ROOT / "outputs"), "prompt": "",
         "prfps": 25, "prfont": "Microsoft YaHei", "prfontsize": 72,
         "prstroke": 5, "prwidth": 1920, "prheight": 1080, "sub_max": 16,

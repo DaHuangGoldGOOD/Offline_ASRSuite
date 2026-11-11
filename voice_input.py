@@ -60,7 +60,7 @@ DEFAULTS = {
     "hotkey": "f9", "hotkey_enabled": True, "language": "zh",
     "insert_mode": "paste", "beep": True, "device": "cuda",
     "silence": 2.5, "max_seconds": 60, "fx": None, "fy": None,
-    "engine": DEFAULT_ENGINE, "voice_model": "base", "prompt": "",
+    "engine": DEFAULT_ENGINE, "voice_model": "2024-07-17", "prompt": "",
 }
 RMS_VOICE = 0.012  # 高于此视为有人声
 # 明显没有输入框的前台窗口类（桌面/任务栏）：只复制不粘贴

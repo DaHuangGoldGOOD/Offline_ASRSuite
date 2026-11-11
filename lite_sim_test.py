@@ -19,7 +19,7 @@ sys.path = [str(ROOT), str(ROOT / "lite_site")] + [
 import asr_engine  # noqa: E402
 
 # 前置断言：确实处于"lite 缺失"状态
-assert not asr_engine.torch_available(), "lite 模拟失败：torch 本来就可导入"
+assert not asr_engine.whisper_backend_available(), "lite 模拟失败：推理栈本来就可导入"
 assert sys.path.count(str(ROOT / "lite_site")) == 1
 
 t0 = time.time()

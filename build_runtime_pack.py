@@ -24,13 +24,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).parent
 
-# whisper 推理的依赖闭包（发行包名）。numpy 故意排除（宿主自带，避免双版本）。
+# whisper 推理的依赖闭包（发行包名）。numpy 故意排除（宿主自带，避免双版本）；
+# onnxruntime 亦排除（仅 vad_filter 用，本项目不启用）。
 PACKAGES = [
-    "torch", "openai-whisper", "numba", "llvmlite", "tiktoken", "regex",
-    "tqdm", "sympy", "mpmath", "networkx", "jinja2", "markupsafe",
-    "fsspec", "filelock", "typing-extensions",
+    "faster-whisper", "ctranslate2", "tokenizers", "av",
+    "huggingface_hub", "coloredlogs", "humanfriendly", "tqdm",
 ]
-EXCLUDE_DIRS = {"numpy"}  # 顶层包名排除
+EXCLUDE_DIRS = {"numpy", "onnxruntime"}  # 顶层包名排除
 
 
 def _site_packages() -> Path:
@@ -71,9 +71,9 @@ def main():
     print(f"收集 {len(files)} 个文件（{total / (1 << 20):.0f}MB），来自 {sp}")
 
     import asr_engine
-    import torch
-    # 输出文件名与 asr_engine.WHISPER_RUNTIME_PACK_NAME 保持一致（跨 torch
-    # 版本稳定，程序侧常量不用改）；torch 版本记录在 SHA256 旁的说明里
+    import ctranslate2
+    # 输出文件名与 asr_engine.WHISPER_RUNTIME_PACK_NAME 保持一致（跨后端
+    # 版本稳定，程序侧常量不用改）；版本记录在 SHA256 旁的说明里
     out = ROOT / "dist_packs" / asr_engine.WHISPER_RUNTIME_PACK_NAME
     out.parent.mkdir(parents=True, exist_ok=True)
 
@@ -86,12 +86,12 @@ def main():
     size = out.stat().st_size
     sha = hashlib.sha256(out.read_bytes()).hexdigest()
     print(f"\n完成: {out}")
-    print(f"torch: {torch.__version__} | 大小: {size / (1 << 20):.0f}MB "
+    print(f"ctranslate2: {ctranslate2.__version__} | 大小: {size / (1 << 20):.0f}MB "
           f"(原始 {total / (1 << 20):.0f}MB)")
     print(f"SHA256: {sha}")
     print("\n发布步骤：")
     print("  1. 上传到项目 GitHub Releases（tag: runtime-v1.0），文件名保持不变")
-    print("  2. 若换 torch 大版本，重新制作并用新 tag，同步 WHISPER_RUNTIME_URLS")
+    print("  2. 若换 ctranslate2 大版本，重新制作并用新 tag，同步 WHISPER_RUNTIME_URLS")
 
 
 def asr_pack_name() -> str:

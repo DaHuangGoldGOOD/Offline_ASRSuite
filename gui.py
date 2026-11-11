@@ -606,9 +606,6 @@ class App:
                 try:
                     if engine == "whisper":
                         device = "cuda" if asr_engine.whisper_cuda_available() else "cpu"
-                        if device == "cuda":
-                            import torch  # 延迟导入：lite 构建按需补运行库后才有
-                            torch.cuda.empty_cache()
                         self.model = asr_engine.load(engine, model_key, device=device)
                     else:
                         # sherpa 系固定 CPU：实测其 CUDA EP 对这三个模型有
@@ -680,14 +677,7 @@ class App:
                     q.put(("file_done", idx, elapsed, outputs))
                     ok += 1
                 except RuntimeError as e:
-                    # torch.cuda.OutOfMemoryError 是 RuntimeError 子类；lite 构建下
-                    # torch 可能尚未安装，统一按 RuntimeError 处理
                     if engine == "whisper" and "out of memory" in str(e).lower():
-                        try:
-                            import torch
-                            torch.cuda.empty_cache()
-                        except Exception:
-                            pass
                         fail += 1
                         q.put(("file_fail", idx, elapsed_text(time.time() - t0),
                                "GPU 显存不足（CUDA out of memory）。请换更小的模型或关闭占用显存的程序。"))

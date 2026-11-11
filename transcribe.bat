@@ -6,7 +6,9 @@ rem Example: transcribe.bat samples\jfk.flac --model tiny --output_dir outputs
 setlocal
 set "WHISPER=%~dp0.venv\Scripts\whisper.exe"
 if not exist "%WHISPER%" (
-    echo .venv not found. Run setup.bat first.
+    echo Legacy whisper CLI is not installed ^(it needs the optional openai-whisper package^).
+    echo Install it with: .venv\Scripts\pip install openai-whisper
+    echo Or use the GUI: gui.py ^(it uses faster-whisper and downloads models automatically^).
     exit /b 1
 )
 if "%~1"=="" (

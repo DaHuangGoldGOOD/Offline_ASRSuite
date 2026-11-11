@@ -33,7 +33,7 @@ cd Offline_ASRSuite
 setup.bat
 ```
 
-`setup.bat` 会自动完成：创建虚拟环境 `.venv` → 安装 CUDA 版 PyTorch（约 2.9GB）→ 安装 Whisper、sherpa-onnx 与全部依赖 → 提取便携版 ffmpeg。
+`setup.bat` 会自动完成：创建虚拟环境 `.venv` → 安装 faster-whisper、sherpa-onnx 与全部依赖（约 200MB，无需 PyTorch）→ 提取便携版 ffmpeg。
 
 启动三个程序：
 
@@ -50,7 +50,7 @@ setup.bat
 
 > 提示：双击 `.py` 文件是不会运行程序的（Python 脚本需要解释器），请用上面的命令，或按「打包成 EXE」章节做成双击即用的 exe。
 
-首次启动对应功能时会自动下载所需模型到 `models\` 目录（Whisper 从 OpenAI CDN；SenseVoice/Paraformer 从 hf-mirror，失败自动切换 GitHub Releases），之后即可完全离线使用。
+首次启动对应功能时会自动下载所需模型到 `models\` 目录（Whisper 为 ctranslate2 格式、SenseVoice/Paraformer 均走 hf-mirror，失败自动切换备用源），之后即可完全离线使用。
 
 ## 功能说明
 
@@ -129,7 +129,7 @@ Whisper 档位参考（GPU）：
 
 ## GPU 加速
 
-**Whisper 引擎**：安装 CUDA 版 PyTorch（`setup.bat` 默认就是 CUDA 版）后自动用 GPU。
+**Whisper 引擎**：走 faster-whisper（ctranslate2），无需 PyTorch。GPU 自动启用——需 cuDNN/cuBLAS DLL（源码部署时 `pip install nvidia-cublas-cu12 nvidia-cudnn-cu12` 即可，程序会自动找到；实测 RTX 4060 上 10.5 秒音频转写 0.2 秒），缺失时自动回退 CPU。
 
 **SenseVoice / Paraformer / Qwen3-ASR：固定 CPU，这是有意为之。** 我们实测过 sherpa-onnx 官方的 CUDA 运行库（v2.0.1，onnxruntime 1.28 CUDA EP，RTX 4060 + 最新驱动）：Paraformer 在 GPU 上**输出错误内容**（attention 内核 broadcast 错误）、SenseVoice 比慢 55% 且输出漂移、Qwen3-ASR 慢一倍——三个模型全都不适合走这条路线。int8 模型在 CPU 上本来就实时（SenseVoice 转写 17 秒音频只要 0.6 秒），没有 GPU 化的必要。仓库保留 `apply_gpu_runtime.py` 实验工具与适配层的 opt-in 通道，供未来 onnxruntime 修复后复测，**当前请勿在生产上启用**。
 
@@ -140,16 +140,16 @@ Whisper 档位参考（GPU）：
 ```bat
 .venv\Scripts\python repackage.py             :: 更新两个程序（全量）
 .venv\Scripts\python repackage.py ASRWrite    :: 只更新批量转写
-.venv\Scripts\python repackage.py --lite     :: 轻量版（不含 torch/whisper，见下）
+.venv\Scripts\python repackage.py --lite     :: 轻量版（不含 Whisper 推理栈，见下）
 .venv\Scripts\python repackage.py --clean     :: 清空缓存完整重建（升级依赖后建议执行）
 ```
 
 ### 轻量版与 Whisper 运行库按需下载
 
-`--lite` 打出的发布包**不包含 torch/whisper**（体积约 3.1GB → 0.9GB），SenseVoice / Paraformer / Qwen3 引擎开箱即用；用户首次切到 Whisper 引擎时，程序会自动补齐运行库：
+`--lite` 打出的发布包**不包含 Whisper 推理栈**（ctranslate2/tokenizers/av，约 200MB），SenseVoice / Paraformer / Qwen3 引擎开箱即用；用户首次切到 Whisper 引擎时，程序会自动补齐运行库：
 
 1. 优先解压 `models\whisper-runtime-cpu-cp310.tar.bz2`（离线场景：手动把运行库包放进 models\ 即可）
-2. 没有本地包时从项目 GitHub Releases（`runtime-v1.0`）下载（约 142MB），悬浮窗/GUI 会显示下载进度
+2. 没有本地包时从项目 GitHub Releases（`runtime-v1.0`）下载（约 46MB），悬浮窗/GUI 会显示下载进度
 3. 解压到 exe 旁 `runtime\` 目录后自动加载，之后断网可用
 
 运行库包的制作与托管：
@@ -158,9 +158,9 @@ Whisper 档位参考（GPU）：
 .venv\Scripts\python build_runtime_pack.py    :: 从 .venv 制作（输出到 dist_packs\）
 ```
 
-- 制作机的 .venv 必须与打包机同 Python 版本；CPU 版/CUDA 版 torch 分别在对应 venv 里各跑一次
+- 制作机的 .venv 必须与打包机同 Python 版本；运行库包不含 CUDA DLL（GPU 用户按 GPU 加速章节补装即可）
 - 产物上传到项目 GitHub Releases（tag `runtime-v1.0`），**文件名保持 `whisper-runtime-cpu-cp310.tar.bz2` 不变**（程序侧常量 `asr_engine.WHISPER_RUNTIME_PACK_NAME` 与之对应）
-- 注意：全量构建会显式收集 torch（`--collect-all torch`），轻量构建则显式排除——因为三入口的 torch/whisper 导入是延迟的，PyInstaller 静态分析对函数内导入照样收集，两条路径都不能省
+- 注意：全量构建会显式收集 Whisper 推理栈（faster_whisper/ctranslate2/tokenizers/av 等），轻量构建则显式 `--exclude-module`——因为三入口的推理栈导入是延迟的，PyInstaller 静态分析对函数内导入照样收集，两条路径都不能省
 
 说明：
 
@@ -202,11 +202,11 @@ Offline_ASRSuite\
 
 **想提高专有名词的准确率？** 提示词引导仅 Whisper 引擎支持：GUI 填"提示词"输入框、语音输入在 `voice_input_settings.json` 加 `"prompt"`、命令行用 `--initial_prompt`，把关键词自然地写进一句话里即可。其他引擎可尝试换 Whisper large-v3 对比效果。
 
-**只有 AMD/Intel 显卡或想省显存？** 安装时把 `setup.bat` 里的 torch 换成 CPU 版（文件内有注释说明），程序会自动以 CPU 运行；或者直接用 SenseVoice / Paraformer 引擎——int8 模型 CPU 即可实时转写，完全不碰 torch。
+**只有 AMD/Intel 显卡？** Whisper 引擎自动回退 CPU 运行；或者直接用 SenseVoice / Paraformer 引擎——int8 模型 CPU 即可实时转写。
 
 ## 致谢
 
-- [OpenAI Whisper](https://github.com/openai/whisper) 及 [openai-whisper](https://pypi.org/project/openai-whisper/) 官方实现
+- [Whisper](https://github.com/openai/whisper) / [faster-whisper](https://github.com/SYSTRAN/faster-whisper)（ctranslate2 推理）
 - [SenseVoice](https://github.com/FunAudioLLM/SenseVoice)、[FunASR](https://github.com/modelscope/FunASR)（Paraformer）与 [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)——中文识别引擎与其 ONNX 运行时
 - [tkinterdnd2](https://github.com/pmgagne/tkinterdnd2)、[pystray](https://github.com/moses-palmer/pynput)、[sounddevice](https://python-sounddevice.readthedocs.io/)、[imageio-ffmpeg](https://github.com/imageio/imageio-ffmpeg) 等优秀的开源库
 
@@ -214,4 +214,4 @@ Offline_ASRSuite\
 
 本项目代码以 [MIT](LICENSE) 许可证发布。
 
-第三方组件遵循其各自许可：Whisper 模型权重与 openai-whisper 为 MIT；SenseVoice / Paraformer / 标点模型为 Apache-2.0 或 ModelScope 使用条款；便携版 ffmpeg 为 GPL 构建，自用无碍，对外分发打包版时请留意相应的 GPL 义务。
+第三方组件遵循其各自许可：Whisper 模型权重为 MIT，faster-whisper/ctranslate2 为 MIT/Apache-2.0；SenseVoice / Paraformer / 标点模型为 Apache-2.0 或 ModelScope 使用条款；便携版 ffmpeg 为 GPL 构建，自用无碍，对外分发打包版时请留意相应的 GPL 义务。

@@ -257,9 +257,6 @@ class VoiceInput:
         self._push_status("正在切换设备...")
         old, self.model = self.model, None
         del old
-        if asr_engine.whisper_cuda_available():
-            import torch  # 延迟导入：lite 构建按需补运行库后才有
-            torch.cuda.empty_cache()
         self._load_model()
 
     # ---------- 麦克风 ----------

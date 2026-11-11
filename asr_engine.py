@@ -238,11 +238,10 @@ _DEFAULT_MODEL = {"whisper": "medium", "sensevoice": "2024-07-17",
                   "paraformer": "zh-2024-03-09", "qwen3": "0.6B"}
 
 # ---------- Whisper 运行库按需下载（轻量版构建） ----------
-# 轻量版 exe 不打包 torch/whisper（约省 300MB CPU / 3GB CUDA），首次切到
-# Whisper 引擎时从这里补齐：解压到 exe 旁 runtime\ 目录并注入 sys.path。
-# 运行库包由 build_runtime_pack.py 从全量 venv 制作（含 whisper/torch 及其
-# 全部依赖，whisper 推理依赖闭包），托管在项目 GitHub Releases；
-# 离线场景可直接把包放到 models\whisper_runtime.tar.bz2。
+# 轻量版 exe 不打包 faster-whisper 推理栈（ctranslate2/tokenizers/av 等），
+# 首次切到 Whisper 引擎时从这里补齐：解压到 exe 旁 runtime\ 目录并注入
+# sys.path。运行库包由 build_runtime_pack.py 从全量 venv 制作，托管在项目
+# GitHub Releases；离线场景可直接把包放到 models\ 下（文件名见常量）。
 WHISPER_RUNTIME_PACK_NAME = "whisper-runtime-cpu-cp310.tar.bz2"
 WHISPER_RUNTIME_URLS = [
     "https://github.com/DaHuangGoldGOOD/Offline_ASRSuite/releases/download/"
@@ -250,18 +249,19 @@ WHISPER_RUNTIME_URLS = [
 ]
 WHISPER_RUNTIME_DIR = ROOT / "runtime"
 
+_RUNTIME_MODULES = ("faster_whisper", "ctranslate2", "tokenizers")
 
-def torch_available() -> bool:
-    """当前环境是否已可用 torch（全量构建/源码 venv 为 True，轻量包默认 False）。"""
+
+def whisper_backend_available() -> bool:
+    """当前环境是否已可用 Whisper 推理后端（faster-whisper 推理栈）。"""
     import importlib.util
-    return importlib.util.find_spec("torch") is not None
+    return all(importlib.util.find_spec(m) is not None for m in _RUNTIME_MODULES)
 
 
 def whisper_cuda_available() -> bool:
-    if not torch_available():
-        return False
-    import torch
-    return torch.cuda.is_available()
+    """Whisper 引擎（ctranslate2）是否值得尝试 GPU：有 NVIDIA 驱动即可尝试，
+    cuDNN/cuBLAS 缺失时由加载层的回退兜底（见 apply_gpu_runtime 思路）。"""
+    return has_cuda_driver()
 
 
 def _inject_runtime_path() -> None:
@@ -275,19 +275,17 @@ def _inject_runtime_path() -> None:
 
 def _runtime_ready() -> bool:
     d = WHISPER_RUNTIME_DIR
-    return (d / "torch" / "__init__.py").exists() \
-        and (d / "whisper" / "__init__.py").exists()
+    return (d / "faster_whisper" / "__init__.py").exists() \
+        and (d / "ctranslate2").is_dir()
 
 
 def ensure_whisper_runtime(progress_cb=None) -> None:
-    """确保 whisper + torch 运行库可用（轻量版首次切 Whisper 引擎时调用）。
+    """确保 faster-whisper 推理栈可用（轻量版首次切 Whisper 引擎时调用）。
 
-    全量构建/源码 venv 里 torch 本来就存在，直接返回；轻量构建依次尝试：
+    全量构建/源码 venv 里推理栈本来就存在，直接返回；轻量构建依次尝试：
     exe 旁 runtime\ 已解压 → models\ 里的本地包 → 远程下载（并行分块）。
     """
-    import importlib.util
-    if (importlib.util.find_spec("torch") is not None
-            and importlib.util.find_spec("whisper") is not None):
+    if whisper_backend_available():
         return
     if _runtime_ready():
         _inject_runtime_path()
@@ -367,6 +365,37 @@ def has_cuda_driver() -> bool:
         return False
 
 
+def gpu_name() -> str | None:
+    """NVIDIA 显卡名（nvidia-smi），取不到返回 None（/health 展示用）。"""
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+            capture_output=True, timeout=5)
+        name = out.stdout.decode(errors="replace").strip().splitlines()[0]
+        return name or None
+    except Exception:
+        return None
+
+
+def _add_nvidia_dll_dirs() -> None:
+    """把 pip nvidia wheel（cublas/cudnn/cudart）的 bin 目录加进 DLL 搜索路径。
+
+    ctranslate2 的 GPU 初始化需要这些 DLL；源码模式从 .venv 找，打包模式
+    由 apply_gpu_runtime 把 DLL 放进 _internal（bootloader 已在搜索路径上）。
+    """
+    sp = ROOT / ".venv" / "Lib" / "site-packages" / "nvidia"
+    for bin_dir in sorted(sp.glob("*")):
+        bin_dir = bin_dir / "bin"
+        if not bin_dir.is_dir():
+            continue
+        try:
+            os.add_dll_directory(str(bin_dir))
+        except (OSError, AttributeError):
+            pass
+        if str(bin_dir) not in os.environ.get("PATH", ""):
+            os.environ["PATH"] = str(bin_dir) + os.pathsep + os.environ.get("PATH", "")
+
+
 def _sherpa_cuda_ready(lib_dir: Path) -> bool:
     """CUDA 运行库是否已叠加且依赖齐备（CUDA 版 onnxruntime + cuBLAS/cuDNN
     DLL 同目录）。不齐备时不请求 cuda——sherpa 的 C++ 层会静默回退 CPU，
@@ -393,13 +422,57 @@ def _file_ok(p: Path) -> bool:
 def is_downloaded(engine: str, model_key: str) -> bool:
     """模型文件是否已完整落盘（.part 机制保证出现即完整）。"""
     if engine == "whisper":
-        p = MODEL_DIR / f"{model_key}.pt"
-        return p.exists() and p.stat().st_size > 10 * (1 << 20)
+        return _fw_is_downloaded(model_key)
     entry = ENGINES[engine]["models"].get(model_key)
     if not entry:
         return False
     d = MODEL_DIR / entry["dir"]
     return all(_file_ok(d / f) for f in entry["files"])
+
+
+def _fw_is_downloaded(model_key: str) -> bool:
+    d = _fw_model_dir(model_key)
+    return all(_file_ok(d / f) for f in _FW_REQUIRED_FILES)
+
+
+# ---------- faster-whisper 模型（ctranslate2 格式，HF Systran 仓库） ----------
+# 与旧 openai-whisper 的 {key}.pt 完全不同的布局：models/faster-whisper-{key}/
+_FW_SOURCES = [  # 按序尝试，失败换下一个源
+    "https://hf-mirror.com/Systran/{repo}/resolve/main/",
+    "https://huggingface.co/Systran/{repo}/resolve/main/",
+]
+_FW_REQUIRED_FILES = ("model.bin", "config.json", "tokenizer.json")
+_FW_OPTIONAL_FILES = ("vocabulary.txt", "vocabulary.json", "preprocessor_config.json")
+
+
+def _fw_model_dir(model_key: str) -> Path:
+    return MODEL_DIR / f"faster-whisper-{model_key}"
+
+
+def _fw_ensure_model(model_key: str, progress_cb=None) -> None:
+    """下载 faster-whisper 模型（逐文件，required 缺一不可，optional 容忍 404）。"""
+    d = _fw_model_dir(model_key)
+    if _fw_is_downloaded(model_key):
+        return
+    repo = f"faster-whisper-{model_key}"
+    d.mkdir(parents=True, exist_ok=True)
+    for fname in (*_FW_REQUIRED_FILES, *_FW_OPTIONAL_FILES):
+        dest = d / fname
+        if _file_ok(dest) or (fname in _FW_OPTIONAL_FILES and dest.exists()):
+            continue
+        last_err: Exception | None = None
+        for base in _FW_SOURCES:
+            try:
+                _download_file(base.format(repo=repo) + fname, dest, progress_cb)
+                last_err = None
+                break
+            except Exception as e:
+                last_err = e
+                dest.with_suffix(dest.suffix + ".part").unlink(missing_ok=True)
+        if last_err is not None:
+            if fname in _FW_OPTIONAL_FILES:
+                continue  # 可选文件：404/网络失败都跳过
+            raise RuntimeError(f"模型 {repo} 的 {fname} 下载失败: {last_err}")
 
 
 def _has_vad() -> bool:
@@ -565,11 +638,9 @@ def _ensure_package(entry: dict, progress_cb=None) -> None:
 def ensure_downloaded(engine: str, model_key: str, progress_cb=None) -> None:
     """确保引擎所需模型齐备（首次使用自动下载）。sherpa 系引擎会顺带补齐 VAD 与标点模型。"""
     if engine == "whisper":
-        if not torch_available():
-            ensure_whisper_runtime(progress_cb)  # 轻量版：按需下载运行库
-        import whisper  # 延迟导入：sherpa 引擎无需加载 torch
-        if not is_downloaded(engine, model_key):
-            whisper._download(whisper._MODELS[model_key], str(MODEL_DIR), False)
+        if not whisper_backend_available():
+            ensure_whisper_runtime(progress_cb)  # 轻量版：按需下载推理栈
+        _fw_ensure_model(model_key, progress_cb)
         return
     entry = ENGINES[engine]["models"][model_key]
     _ensure_package(entry, progress_cb)
@@ -580,23 +651,44 @@ def ensure_downloaded(engine: str, model_key: str, progress_cb=None) -> None:
 
 
 class WhisperEngine:
-    """openai-whisper 的原样包装，保持既有行为（含 fp16 / 提示词 / translate）。"""
+    """faster-whisper（ctranslate2）后端包装，对外保持 whisper 行为。
+
+    与 openai-whisper 的差异都在这里消化：fp16 换成 compute_type、
+    生成器结果换成 whisper 风格 dict、音频文件统一走 ffmpeg 自解码
+    （绕开 PyAV 依赖，缩小运行库包）。
+    """
 
     engine = "whisper"
 
-    def __init__(self, model, device: str):
-        self.model = model
-        self.device = device
+    def __init__(self, model, device: str, compute_type: str):
+        self.model = model  # faster_whisper.WhisperModel
+        self.provider = device  # 实际生效设备（请求 cuda 失败会回退 cpu）
+        self.compute_type = compute_type
 
     def transcribe(self, audio, language=None, initial_prompt=None, task="transcribe",
                    want_timestamps=True, fast=False):
-        kwargs = dict(language=language or None, task=task,
-                      fp16=(self.device == "cuda"), verbose=None)
+        import faster_whisper  # noqa: F401  确认栈可用（load 已保证）
+        if isinstance(audio, np.ndarray):
+            samples = audio
+        else:
+            samples = _decode_audio(audio)  # ffmpeg 直解，不经 PyAV
+        kwargs = dict(
+            language=language or None,
+            task=task,
+            beam_size=1 if fast else 5,
+            # fast 档对齐旧 whisper 行为（贪心 + 不要时间戳）
+            without_timestamps=bool(fast),
+            condition_on_previous_text=True,
+            vad_filter=False,  # 时间戳用自带 segment 边界，长音频交给调用方
+        )
         if initial_prompt:
             kwargs["initial_prompt"] = initial_prompt
-        if fast:  # 语音输入档：贪心解码、不输出时间戳
-            kwargs.update(beam_size=1, without_timestamps=True)
-        return self.model.transcribe(audio, **kwargs)
+        segments_iter, info = self.model.transcribe(samples, **kwargs)
+        segments = [{"start": float(s.start), "end": float(s.end),
+                     "text": (s.text or "").strip()} for s in segments_iter]
+        return {"text": _join_texts(s["text"] for s in segments),
+                "segments": segments,
+                "language": getattr(info, "language", None) or language or "zh"}
 
 
 class SherpaEngine:
@@ -844,19 +936,42 @@ def load(engine: str, model_key: str, device: str = "cpu", progress_cb=None):
     ⚠️ sherpa 系的 device="cuda" 是实验通道（apply_gpu_runtime.py 叠加官方
     CUDA 运行库后可用）：实测 ORT 1.28 的 CUDA EP 对这三个模型有正确性/性能
     问题（Paraformer GPU 输出错误、SenseVoice/Qwen3 反而更慢），入口层一律
-    固定 CPU，不要在生产上启用。Whisper 仅在 CUDA torch 可用时生效。
+    固定 CPU，不要在生产上启用。Whisper 走 faster-whisper/ctranslate2：
+    GPU 仅需 cuDNN/cuBLAS DLL（无需 torch），缺失时自动回退 CPU。
     """
     if engine not in ENGINES:
         raise ValueError(f"未知引擎: {engine}")
     if engine == "whisper":
-        if not torch_available():
-            ensure_whisper_runtime(progress_cb)  # 轻量版：按需下载运行库
-        import torch
-        import whisper
-        if device == "cuda" and not torch.cuda.is_available():
-            raise RuntimeError("CUDA 不可用")
-        model = whisper.load_model(model_key, device=device, download_root=str(MODEL_DIR))
-        return WhisperEngine(model, device)
+        if not whisper_backend_available():
+            ensure_whisper_runtime(progress_cb)  # 轻量版：按需下载推理栈
+        ensure_downloaded(engine, model_key, progress_cb)
+        import ctranslate2
+        import faster_whisper
+
+        compute_type, provider = "int8", "cpu"
+        if device == "cuda":
+            try:
+                _add_nvidia_dll_dirs()  # cuDNN/cuBLAS（pip nvidia wheel）
+                supported = ctranslate2.get_supported_compute_types("cuda")
+                # GPU 首选 int8_float16；cuDNN/cuBLAS 缺失时这里会抛错 → 回退
+                compute_type = ("int8_float16"
+                                if "int8_float16" in supported else "float16")
+                provider = "cuda"
+            except Exception as e:
+                print(f"[asr_engine] Whisper GPU 不可用，回退 CPU（{e}）")
+        try:
+            model = faster_whisper.WhisperModel(
+                str(_fw_model_dir(model_key)), device=provider,
+                compute_type=compute_type, cpu_threads=4)
+        except Exception as e:
+            if provider != "cuda":
+                raise
+            print(f"[asr_engine] Whisper GPU 初始化失败，回退 CPU（{e}）")
+            model = faster_whisper.WhisperModel(
+                str(_fw_model_dir(model_key)), device="cpu",
+                compute_type="int8", cpu_threads=4)
+            provider = "cpu"
+        return WhisperEngine(model, provider, compute_type)
 
     ensure_downloaded(engine, model_key, progress_cb)
     import sherpa_onnx

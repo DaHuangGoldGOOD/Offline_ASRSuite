@@ -1,5 +1,6 @@
-# 核心 ASR（torch 需单独安装 CUDA 版，见 setup.bat / README 安装步骤）
-openai-whisper==20250625
+# 核心 ASR（faster-whisper / ctranslate2，无 torch；模型首次使用自动下载，
+# GPU 需 cuDNN/cuBLAS DLL，见 README「GPU 加速」）
+faster-whisper==1.2.1
 
 # 扩展 ASR 引擎（SenseVoice / Paraformer，int8 onnx，CPU 实时；
 # 自带 onnxruntime，不依赖 torch）

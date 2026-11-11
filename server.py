@@ -82,9 +82,6 @@ def _run_transcribe(audio_path: str, language, task, initial_prompt) -> dict:
         if "translate" in msg:
             raise HTTPException(400, "translate 任务仅 Whisper 引擎支持") from e
         if "out of memory" in msg:
-            if asr_engine.torch_available():
-                import torch
-                torch.cuda.empty_cache()
             raise HTTPException(503, "GPU 显存不足，请换更小的模型（如 small）或关闭占用显存的程序") from e
         raise
 
@@ -96,10 +93,7 @@ def health():
         "engine": state["engine"],
         "model": state["model_name"],
         "device": state["device"],
-        "gpu_name": (torch.cuda.get_device_name(0)
-                     if asr_engine.torch_available()
-                     and asr_engine.whisper_cuda_available()
-                     else None),
+        "gpu_name": asr_engine.gpu_name(),
     }
 
 

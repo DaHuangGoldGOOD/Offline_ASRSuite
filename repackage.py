@@ -31,18 +31,23 @@ _TKDND_DIR = PYI.parent.parent / "Lib" / "site-packages" / "tkinterdnd2" / "tkdn
 _TKDND_ARGS = (["--add-data", f"{_TKDND_DIR};tkinterdnd2/tkdnd"]
                if _TKDND_DIR.is_dir() else [])
 
-# 全量构建的 whisper/torch 收集项。⚠️ 三入口的 torch/whisper 导入都是延迟的
+# 全量构建的 whisper 推理栈收集项。⚠️ 三入口的 faster_whisper 导入都是延迟的
 # （轻量版按需下载运行库），PyInstaller 静态分析看不见它们——全量构建必须
-# 显式 collect，否则 torch 会从运行库里消失、Whisper 引擎在全量包里坏掉。
-_TORCH_ARGS = ["--collect-all", "torch"]
+# 显式 collect，否则推理栈会从运行库里消失、Whisper 引擎在全量包里坏掉。
+# av/ctranslate2 等被 faster_whisper 依赖图带入，但显式收集更稳。
+_WHISPER_ARGS = [
+    "--collect-all", "faster_whisper", "--collect-all", "ctranslate2",
+    "--collect-all", "tokenizers", "--collect-all", "av",
+    "--collect-all", "huggingface_hub", "--collect-all", "coloredlogs",
+    "--collect-all", "humanfriendly", "--collect-all", "tqdm",
+]
 
 APPS = {
     "ASRWrite": {
         "entry": "gui.py",
         "args": [
-            "--collect-all", "whisper", "--collect-all", "tiktoken",
-            "--collect-all", "tkinterdnd2", "--collect-all", "numba",
-            *_TORCH_ARGS,
+            *_WHISPER_ARGS,
+            "--collect-all", "tkinterdnd2",
             # sherpa_onnx 的原生 DLL（onnxruntime 等）都在 sherpa_onnx 包目录内，
             # collect-all 一次即可；依赖的 sherpa-onnx-core 发行包不是可导入模块
             "--collect-all", "sherpa_onnx",
@@ -55,10 +60,9 @@ APPS = {
     "VoiceInput": {
         "entry": "voice_input.py",
         "args": [
-            "--collect-all", "whisper", "--collect-all", "tiktoken",
-            "--collect-all", "numba", "--collect-all", "pystray",
+            *_WHISPER_ARGS,
+            "--collect-all", "pystray",
             "--collect-all", "pynput", "--collect-all", "sounddevice",
-            *_TORCH_ARGS,
             "--collect-all", "sherpa_onnx",
             # 发布目录两个 exe 共用 _internal（部署时后者覆盖前者），
             # 因此 VoiceInput 也要收 tkinterdnd2，保证运行库是全量超集
@@ -71,10 +75,12 @@ APPS = {
 }
 
 # 轻量构建要剔除的收集项（whisper 推理栈，运行库改为首次使用时下载）
-_LITE_DROP = ("torch", "whisper", "tiktoken", "numba")
-# ⚠️ PyInstaller 会跟踪函数内的延迟导入（asr_engine.load 里的 import torch
-# 照样被收集），光剔除 collect-all 不够，必须显式 exclude-module
-_LITE_EXCLUDES = ("torch", "whisper", "numba", "llvmlite", "tiktoken")
+_LITE_DROP = ("faster_whisper", "ctranslate2", "tokenizers", "av",
+              "huggingface_hub", "coloredlogs", "humanfriendly", "tqdm")
+# ⚠️ PyInstaller 会跟踪函数内的延迟导入（asr_engine.load 里的 import
+# faster_whisper 照样被收集），光剔除 collect-all 不够，必须显式 exclude-module
+_LITE_EXCLUDES = ("faster_whisper", "ctranslate2", "tokenizers", "av",
+                  "huggingface_hub", "tqdm")
 
 
 def _app_args(name: str, lite: bool) -> list:

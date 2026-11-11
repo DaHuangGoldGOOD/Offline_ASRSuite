@@ -31,18 +31,24 @@ _TKDND_DIR = PYI.parent.parent / "Lib" / "site-packages" / "tkinterdnd2" / "tkdn
 _TKDND_ARGS = (["--add-data", f"{_TKDND_DIR};tkinterdnd2/tkdnd"]
                if _TKDND_DIR.is_dir() else [])
 
+# 全量构建的 whisper/torch 收集项。⚠️ 三入口的 torch/whisper 导入都是延迟的
+# （轻量版按需下载运行库），PyInstaller 静态分析看不见它们——全量构建必须
+# 显式 collect，否则 torch 会从运行库里消失、Whisper 引擎在全量包里坏掉。
+_TORCH_ARGS = ["--collect-all", "torch"]
+
 APPS = {
     "ASRWrite": {
         "entry": "gui.py",
         "args": [
             "--collect-all", "whisper", "--collect-all", "tiktoken",
             "--collect-all", "tkinterdnd2", "--collect-all", "numba",
+            *_TORCH_ARGS,
             # sherpa_onnx 的原生 DLL（onnxruntime 等）都在 sherpa_onnx 包目录内，
             # collect-all 一次即可；依赖的 sherpa-onnx-core 发行包不是可导入模块
             "--collect-all", "sherpa_onnx",
             "--collect-data", "imageio_ffmpeg",
             "--hidden-import", "pr_xml", "--hidden-import", "sub_split",
-            "--hidden-import", "asr_engine",
+            "--hidden-import", "writers", "--hidden-import", "asr_engine",
             *_TKDND_ARGS,
         ],
     },
@@ -52,26 +58,51 @@ APPS = {
             "--collect-all", "whisper", "--collect-all", "tiktoken",
             "--collect-all", "numba", "--collect-all", "pystray",
             "--collect-all", "pynput", "--collect-all", "sounddevice",
+            *_TORCH_ARGS,
             "--collect-all", "sherpa_onnx",
             # 发布目录两个 exe 共用 _internal（部署时后者覆盖前者），
             # 因此 VoiceInput 也要收 tkinterdnd2，保证运行库是全量超集
             "--collect-all", "tkinterdnd2",
-            "--hidden-import", "asr_engine",
+            "--hidden-import", "asr_engine", "--hidden-import", "writers",
             *_TKDND_ARGS,
             "--add-data", "mic.png;.", "--add-data", "background.png;.",
         ],
     },
 }
 
+# 轻量构建要剔除的收集项（whisper 推理栈，运行库改为首次使用时下载）
+_LITE_DROP = ("torch", "whisper", "tiktoken", "numba")
+# ⚠️ PyInstaller 会跟踪函数内的延迟导入（asr_engine.load 里的 import torch
+# 照样被收集），光剔除 collect-all 不够，必须显式 exclude-module
+_LITE_EXCLUDES = ("torch", "whisper", "numba", "llvmlite", "tiktoken")
 
-def build(name: str, clean: bool):
+
+def _app_args(name: str, lite: bool) -> list:
+    args = list(APPS[name]["args"])
+    if not lite:
+        return args
+    out, i = [], 0
+    while i < len(args):
+        if (args[i] == "--collect-all" and i + 1 < len(args)
+                and args[i + 1] in _LITE_DROP):
+            i += 2  # 连同参数值一起剔除
+            continue
+        out.append(args[i])
+        i += 1
+    for mod in _LITE_EXCLUDES:  # 延迟导入也会被静态分析收集，必须显式排除
+        out += ["--exclude-module", mod]
+    return out
+
+
+def build(name: str, clean: bool, lite: bool):
     cfg = APPS[name]
     cmd = [str(PYI), "-m", "PyInstaller", "--noconfirm", "--onedir",
            "--windowed", "--name", name, "--icon", f"{name}.ico"]
     if clean:
         cmd.append("--clean")
-    cmd += cfg["args"] + [cfg["entry"]]
-    print(f"[{name}] 开始打包" + ("（完整重建）" if clean else "（复用缓存）") + " ...")
+    cmd += _app_args(name, lite) + [cfg["entry"]]
+    tag = "（轻量版：不含 torch/whisper，首次使用时下载）" if lite else ""
+    print(f"[{name}] 开始打包{tag}" + ("（完整重建）" if clean else "（复用缓存）") + " ...")
     subprocess.run(cmd, check=True, cwd=str(ROOT))
 
 
@@ -104,6 +135,9 @@ def main():
                         help="连 _internal 运行库一起覆盖（依赖有变化时用）")
     parser.add_argument("--clean", action="store_true",
                         help="清空 PyInstaller 缓存完整重建")
+    parser.add_argument("--lite", action="store_true",
+                        help="轻量版：不打包 torch/whisper/numba（体积减半），"
+                             "用户首次切 Whisper 引擎时按需下载运行库")
     args = parser.parse_args()
     bad = [a for a in args.apps if a not in APPS]
     if bad:
@@ -112,7 +146,7 @@ def main():
         raise SystemExit("未找到 .venv，请先运行 setup.bat")
     names = args.apps or list(APPS)
     for name in names:
-        build(name, args.clean)
+        build(name, args.clean, args.lite)
         deploy(name, args.with_runtime)
     print("完成。dist\\WhisperSuite 即为最终发布目录。")
 

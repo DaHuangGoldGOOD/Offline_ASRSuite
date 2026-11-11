@@ -237,6 +237,105 @@ ENGINES = {
 _DEFAULT_MODEL = {"whisper": "medium", "sensevoice": "2024-07-17",
                   "paraformer": "zh-2024-03-09", "qwen3": "0.6B"}
 
+# ---------- Whisper 运行库按需下载（轻量版构建） ----------
+# 轻量版 exe 不打包 torch/whisper（约省 300MB CPU / 3GB CUDA），首次切到
+# Whisper 引擎时从这里补齐：解压到 exe 旁 runtime\ 目录并注入 sys.path。
+# 运行库包由 build_runtime_pack.py 从全量 venv 制作（含 whisper/torch 及其
+# 全部依赖，whisper 推理依赖闭包），托管在项目 GitHub Releases；
+# 离线场景可直接把包放到 models\whisper_runtime.tar.bz2。
+WHISPER_RUNTIME_PACK_NAME = "whisper-runtime-cpu-cp310.tar.bz2"
+WHISPER_RUNTIME_URLS = [
+    "https://github.com/DaHuangGoldGOOD/Offline_ASRSuite/releases/download/"
+    f"runtime-v1.0/{WHISPER_RUNTIME_PACK_NAME}",
+]
+WHISPER_RUNTIME_DIR = ROOT / "runtime"
+
+
+def torch_available() -> bool:
+    """当前环境是否已可用 torch（全量构建/源码 venv 为 True，轻量包默认 False）。"""
+    import importlib.util
+    return importlib.util.find_spec("torch") is not None
+
+
+def whisper_cuda_available() -> bool:
+    if not torch_available():
+        return False
+    import torch
+    return torch.cuda.is_available()
+
+
+def _inject_runtime_path() -> None:
+    if str(WHISPER_RUNTIME_DIR) not in sys.path:
+        sys.path.insert(0, str(WHISPER_RUNTIME_DIR))
+    try:
+        os.add_dll_directory(str(WHISPER_RUNTIME_DIR))
+    except (OSError, AttributeError):
+        pass
+
+
+def _runtime_ready() -> bool:
+    d = WHISPER_RUNTIME_DIR
+    return (d / "torch" / "__init__.py").exists() \
+        and (d / "whisper" / "__init__.py").exists()
+
+
+def ensure_whisper_runtime(progress_cb=None) -> None:
+    """确保 whisper + torch 运行库可用（轻量版首次切 Whisper 引擎时调用）。
+
+    全量构建/源码 venv 里 torch 本来就存在，直接返回；轻量构建依次尝试：
+    exe 旁 runtime\ 已解压 → models\ 里的本地包 → 远程下载（并行分块）。
+    """
+    import importlib.util
+    if (importlib.util.find_spec("torch") is not None
+            and importlib.util.find_spec("whisper") is not None):
+        return
+    if _runtime_ready():
+        _inject_runtime_path()
+        return
+    WHISPER_RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+
+    # 1) 本地包（离线场景：手动把包放进 models\）
+    local = MODEL_DIR / WHISPER_RUNTIME_PACK_NAME
+    if local.exists():
+        _extract_runtime(local)
+        _inject_runtime_path()
+        return
+
+    # 2) 远程下载
+    last_err: Exception | None = None
+    for url in WHISPER_RUNTIME_URLS:
+        try:
+            _download_file(url, local, progress_cb)
+            _extract_runtime(local)
+            _inject_runtime_path()
+            return
+        except Exception as e:
+            last_err = e
+            (MODEL_DIR / (WHISPER_RUNTIME_PACK_NAME + ".part")).unlink(missing_ok=True)
+    raise RuntimeError(
+        "Whisper 运行库下载失败。可手动下载 "
+        f"{WHISPER_RUNTIME_PACK_NAME} 放到 models\\ 目录后重试"
+        f"（已尝试 {len(WHISPER_RUNTIME_URLS)} 个下载源）: {last_err}")
+
+
+def _extract_runtime(tar_path: Path) -> None:
+    """解压运行库包到 runtime\（成员名必须是顶层目录/文件，防路径穿越）。"""
+    import tarfile
+    print(f"[asr_engine] 解压 Whisper 运行库 {tar_path.name} -> {WHISPER_RUNTIME_DIR}")
+    with tarfile.open(tar_path, "r:bz2") as tf:
+        for m in tf.getmembers():
+            dest = (WHISPER_RUNTIME_DIR / m.name).resolve()
+            if not dest.is_relative_to(WHISPER_RUNTIME_DIR.resolve()):
+                continue  # 跳过可疑成员
+            if m.isdir():
+                dest.mkdir(parents=True, exist_ok=True)
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with tf.extractfile(m) as src, open(dest, "wb") as out:
+                shutil.copyfileobj(src, out)
+    print("[asr_engine] Whisper 运行库就绪")
+
+
 # 子句聚合按句末标点切分；句内的逗号等次级标点交给 sub_split 按比例分配
 _CLAUSE_ENDERS = ("。", "！", "？", "；", "!", "?", ";", "…")
 
@@ -466,6 +565,8 @@ def _ensure_package(entry: dict, progress_cb=None) -> None:
 def ensure_downloaded(engine: str, model_key: str, progress_cb=None) -> None:
     """确保引擎所需模型齐备（首次使用自动下载）。sherpa 系引擎会顺带补齐 VAD 与标点模型。"""
     if engine == "whisper":
+        if not torch_available():
+            ensure_whisper_runtime(progress_cb)  # 轻量版：按需下载运行库
         import whisper  # 延迟导入：sherpa 引擎无需加载 torch
         if not is_downloaded(engine, model_key):
             whisper._download(whisper._MODELS[model_key], str(MODEL_DIR), False)
@@ -748,6 +849,8 @@ def load(engine: str, model_key: str, device: str = "cpu", progress_cb=None):
     if engine not in ENGINES:
         raise ValueError(f"未知引擎: {engine}")
     if engine == "whisper":
+        if not torch_available():
+            ensure_whisper_runtime(progress_cb)  # 轻量版：按需下载运行库
         import torch
         import whisper
         if device == "cuda" and not torch.cuda.is_available():

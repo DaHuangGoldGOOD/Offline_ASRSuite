@@ -12,15 +12,13 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-import torch
 import uvicorn
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, PlainTextResponse
 
-from whisper.utils import get_writer  # 依赖已安装的 whisper 包：统一字幕输出格式
-
 import asr_engine  # 本地模块：引擎适配层（下载/加载/统一转写接口）
+import writers  # 本地模块：转写结果写出（复刻 whisper 格式，lite 构建零 whisper 依赖）
 import pr_xml  # 本地模块：生成 Premiere 轨道字幕 XML
 import sub_split  # 本地模块：字幕断句
 
@@ -32,7 +30,7 @@ state = {
     "model": None,
     "engine": os.environ.get("ASR_ENGINE", "whisper"),
     "model_name": os.environ.get("WHISPER_MODEL", ""),
-    "device": "cuda" if torch.cuda.is_available() else "cpu",
+    "device": "cuda" if asr_engine.whisper_cuda_available() else "cpu",
     "lock": threading.Lock(),  # 模型不支持并发推理，串行处理请求
 }
 
@@ -44,7 +42,7 @@ async def lifespan(_: FastAPI):
     if not state["model_name"]:
         state["model_name"] = asr_engine.default_model(engine)
     if engine == "whisper":
-        if not torch.cuda.is_available():
+        if not asr_engine.whisper_cuda_available():
             state["device"] = "cpu"
     else:
         # sherpa 系固定 CPU（其 CUDA EP 有正确性问题，见 README「GPU 加速」）
@@ -84,7 +82,9 @@ def _run_transcribe(audio_path: str, language, task, initial_prompt) -> dict:
         if "translate" in msg:
             raise HTTPException(400, "translate 任务仅 Whisper 引擎支持") from e
         if "out of memory" in msg:
-            torch.cuda.empty_cache()
+            if asr_engine.torch_available():
+                import torch
+                torch.cuda.empty_cache()
             raise HTTPException(503, "GPU 显存不足，请换更小的模型（如 small）或关闭占用显存的程序") from e
         raise
 
@@ -96,7 +96,10 @@ def health():
         "engine": state["engine"],
         "model": state["model_name"],
         "device": state["device"],
-        "gpu_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
+        "gpu_name": (torch.cuda.get_device_name(0)
+                     if asr_engine.torch_available()
+                     and asr_engine.whisper_cuda_available()
+                     else None),
     }
 
 
@@ -164,9 +167,10 @@ async def transcribe(
             )
             text = out_path.read_text(encoding="utf-8-sig")
         elif response_format in TEXT_FORMATS:
-            # 临时输入文件名为 input.*，输出即 tmp_dir/input.{txt|srt|vtt|tsv}
-            get_writer(response_format, str(tmp_dir))(write_result, str(tmp_path))
-            text = (tmp_dir / f"input.{response_format}").read_text(encoding="utf-8")
+            # 写到独立输出文件再读回（不再依赖 whisper writer 的命名约定）
+            out_path = tmp_dir / f"input.{response_format}"
+            writers.write(response_format, write_result, str(out_path))
+            text = out_path.read_text(encoding="utf-8")
     finally:
         for p in tmp_dir.glob("*"):
             p.unlink(missing_ok=True)

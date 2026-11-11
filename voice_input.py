@@ -30,7 +30,6 @@ import numpy as np
 import pyperclip
 import pystray
 import sounddevice as sd
-import torch
 import winsound
 from PIL import Image, ImageDraw
 
@@ -187,7 +186,7 @@ class VoiceInput:
         want = self.settings.get("device", "cuda")
         if engine == "whisper":
             candidates = [d for d in dict.fromkeys((want, "cpu"))
-                          if d != "cuda" or torch.cuda.is_available()]
+                          if d != "cuda" or asr_engine.whisper_cuda_available()]
         else:
             candidates = ["cpu"]  # sherpa 系固定 CPU（其 CUDA EP 有正确性问题，见 README）
         self.model = None
@@ -258,7 +257,8 @@ class VoiceInput:
         self._push_status("正在切换设备...")
         old, self.model = self.model, None
         del old
-        if torch.cuda.is_available():
+        if asr_engine.whisper_cuda_available():
+            import torch  # 延迟导入：lite 构建按需补运行库后才有
             torch.cuda.empty_cache()
         self._load_model()
 

@@ -25,3 +25,8 @@ desktop.ini
 .DS_Store
 /.zcode
 CLAUDE.md
+
+# ==== 运行库包制作产物（build_runtime_pack.py 可重建）====
+dist_packs/
+runtime/
+lite_site/

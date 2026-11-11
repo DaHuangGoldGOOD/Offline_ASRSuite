@@ -138,10 +138,29 @@ Whisper 档位参考（GPU）：
 改完代码想更新 exe，一条命令即可（脚本只构建并替换 exe 本体，不重复拷贝 4GB 运行库；有 `build\` 缓存时只需 1-2 分钟）：
 
 ```bat
-.venv\Scripts\python repackage.py             :: 更新两个程序
+.venv\Scripts\python repackage.py             :: 更新两个程序（全量）
 .venv\Scripts\python repackage.py ASRWrite    :: 只更新批量转写
+.venv\Scripts\python repackage.py --lite     :: 轻量版（不含 torch/whisper，见下）
 .venv\Scripts\python repackage.py --clean     :: 清空缓存完整重建（升级依赖后建议执行）
 ```
+
+### 轻量版与 Whisper 运行库按需下载
+
+`--lite` 打出的发布包**不包含 torch/whisper**（体积约 3.1GB → 0.9GB），SenseVoice / Paraformer / Qwen3 引擎开箱即用；用户首次切到 Whisper 引擎时，程序会自动补齐运行库：
+
+1. 优先解压 `models\whisper-runtime-cpu-cp310.tar.bz2`（离线场景：手动把运行库包放进 models\ 即可）
+2. 没有本地包时从项目 GitHub Releases（`runtime-v1.0`）下载（约 142MB），悬浮窗/GUI 会显示下载进度
+3. 解压到 exe 旁 `runtime\` 目录后自动加载，之后断网可用
+
+运行库包的制作与托管：
+
+```bat
+.venv\Scripts\python build_runtime_pack.py    :: 从 .venv 制作（输出到 dist_packs\）
+```
+
+- 制作机的 .venv 必须与打包机同 Python 版本；CPU 版/CUDA 版 torch 分别在对应 venv 里各跑一次
+- 产物上传到项目 GitHub Releases（tag `runtime-v1.0`），**文件名保持 `whisper-runtime-cpu-cp310.tar.bz2` 不变**（程序侧常量 `asr_engine.WHISPER_RUNTIME_PACK_NAME` 与之对应）
+- 注意：全量构建会显式收集 torch（`--collect-all torch`），轻量构建则显式排除——因为三入口的 torch/whisper 导入是延迟的，PyInstaller 静态分析对函数内导入照样收集，两条路径都不能省
 
 说明：
 

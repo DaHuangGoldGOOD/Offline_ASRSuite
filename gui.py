@@ -44,12 +44,10 @@ except Exception:
     pass
 os.environ["PATH"] = str(ROOT / "ffmpeg" / "bin") + os.pathsep + os.environ.get("PATH", "")
 
-import torch
-from whisper.utils import get_writer  # 依赖已安装的 whisper 包：统一字幕输出格式
-
 import asr_engine  # 本地模块：ASR 引擎适配层（模型下载/加载/统一转写接口）
 import pr_xml  # 本地模块：生成 Premiere 轨道字幕 XML
 import sub_split  # 本地模块：字幕断句
+import writers  # 本地模块：转写结果写出（复刻 whisper 格式，lite 构建零 whisper 依赖）
 
 SETTINGS_FILE = ROOT / "gui_settings.json"
 
@@ -546,7 +544,7 @@ class App:
         self.stop_event.clear()
         self._set_running_ui(True, len(pending))
         if st["engine"] == "whisper":
-            status = "准备中..." if torch.cuda.is_available() else \
+            status = "准备中..." if asr_engine.whisper_cuda_available() else \
                 "警告: 未检测到 CUDA，将使用 CPU（速度慢）。"
         else:
             status = f"准备中（{asr_engine.engine_label(st['engine'])}，CPU 转写）..."
@@ -607,8 +605,9 @@ class App:
 
                 try:
                     if engine == "whisper":
-                        device = "cuda" if torch.cuda.is_available() else "cpu"
+                        device = "cuda" if asr_engine.whisper_cuda_available() else "cpu"
                         if device == "cuda":
+                            import torch  # 延迟导入：lite 构建按需补运行库后才有
                             torch.cuda.empty_cache()
                         self.model = asr_engine.load(engine, model_key, device=device)
                     else:
@@ -673,18 +672,29 @@ class App:
                                 font_size=int(st.get("prfontsize", 72)),
                                 stroke_width=int(st.get("prstroke", 5)))
                         elif fmt in ("srt", "vtt"):
-                            get_writer(fmt, str(outdir))(write_result, str(target))
+                            writers.write(fmt, write_result, str(target))
                         else:
-                            get_writer(fmt, str(outdir))(result, str(target))
+                            writers.write(fmt, result, str(target))  # txt/tsv/json 保持原始分段
                         outputs.append(str(outdir / f"{base}.{ext}"))
                     elapsed = time.time() - t0
                     q.put(("file_done", idx, elapsed, outputs))
                     ok += 1
-                except torch.cuda.OutOfMemoryError:
-                    torch.cuda.empty_cache()
-                    fail += 1
-                    q.put(("file_fail", idx, elapsed_text(time.time() - t0),
-                           "GPU 显存不足（CUDA out of memory）。请换更小的模型或关闭占用显存的程序。"))
+                except RuntimeError as e:
+                    # torch.cuda.OutOfMemoryError 是 RuntimeError 子类；lite 构建下
+                    # torch 可能尚未安装，统一按 RuntimeError 处理
+                    if engine == "whisper" and "out of memory" in str(e).lower():
+                        try:
+                            import torch
+                            torch.cuda.empty_cache()
+                        except Exception:
+                            pass
+                        fail += 1
+                        q.put(("file_fail", idx, elapsed_text(time.time() - t0),
+                               "GPU 显存不足（CUDA out of memory）。请换更小的模型或关闭占用显存的程序。"))
+                    else:
+                        fail += 1
+                        q.put(("file_fail", idx, elapsed_text(time.time() - t0),
+                               f"{type(e).__name__}: {e}"))
                 except Exception as e:
                     fail += 1
                     q.put(("file_fail", idx, elapsed_text(time.time() - t0),

@@ -764,21 +764,13 @@ def elapsed_text(seconds: float) -> str:
     return f"{seconds:.1f}s"
 
 
-def human_size(n: float) -> str:
-    return f"{n / (1 << 30):.1f}GB" if n >= (1 << 30) else f"{n / (1 << 20):.0f}MB"
-
-
 def model_display(engine: str, key: str) -> str:
     """模型在下拉框里的显示文案：标出是否已下载及大小。"""
     info = asr_engine.ENGINES[engine]["models"].get(key, {})
     label = info.get("label", key)
     if asr_engine.is_downloaded(engine, key):
-        size = info.get("size", "")
-        if engine == "whisper":
-            # whisper 下载时直接写最终文件名（无 .part），展示实际文件大小
-            path = MODEL_DIR / f"{key}.pt"
-            size = human_size(path.stat().st_size)
-        return f"✓ {label}  已下载（{size}）"
+        # 大小统一用注册表标注（whisper 已是 ctranslate2 格式，无 .pt 可 stat）
+        return f"✓ {label}  已下载（{info.get('size', '')}）"
     return (f"{label}  未下载（约{info.get('size', '?')}，"
             "选中后首次使用时自动下载）")
 

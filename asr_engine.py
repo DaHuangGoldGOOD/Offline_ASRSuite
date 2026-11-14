@@ -569,16 +569,24 @@ def _download_parallel(url: str, part: Path, total: int, progress_cb=None,
                     shutil.copyfileobj(f, out, 1 << 20)
 
 
-def _download_from_source(source: dict, entry: dict, progress_cb=None) -> None:
-    """按一种来源把 entry 需要的文件补齐；失败抛异常，由调用方换下一个来源。"""
-    d = MODEL_DIR / entry["dir"]
+def _download_from_source(source: dict, entry: dict, progress_cb=None,
+                          dest_dir: Path | None = None) -> None:
+    """按一种来源把 entry 需要的文件补齐；失败抛异常，由调用方换下一个来源。
+
+    dest_dir 供测试注入目标目录；缺省解压到 MODEL_DIR/entry["dir"]。
+    """
+    d = dest_dir or (MODEL_DIR / entry["dir"])
     d.mkdir(parents=True, exist_ok=True)
     if "tarball" in source:
         members = source["members"]
         dir_members = source.get("dir_members") or {}  # {"tokenizer/": "tokenizer"}
         with tempfile.TemporaryDirectory(prefix="asr_dl_") as tmp:
             tar_path = Path(tmp) / "model.tar.bz2"
-            _download_file(source["tarball"], tar_path, progress_cb)
+            # tarball 字段是本地已有文件时直接复用（重试省去 878MB 重下）
+            if Path(source["tarball"]).is_file():
+                shutil.copyfile(source["tarball"], tar_path)
+            else:
+                _download_file(source["tarball"], tar_path, progress_cb)
             with tarfile.open(tar_path, "r:bz2") as tf:
                 written = set()
                 # 按成员 basename 匹配，兼容打包目录层级差异；
@@ -591,8 +599,13 @@ def _download_from_source(source: dict, entry: dict, progress_cb=None) -> None:
                     rel = None
                     for src_prefix, dst_dir in dir_members.items():
                         norm = m.name.replace("\\", "/")
-                        if norm.startswith(src_prefix):
-                            dest_dir_root, rel = dst_dir, norm[len(src_prefix):]
+                        # 目录前缀可能带压缩包顶层目录（如
+                        # "sherpa-onnx-.../tokenizer/vocab.json"），取前缀
+                        # 之后的部分；找不到前缀才视为不匹配
+                        idx = norm.find(src_prefix)
+                        if idx != -1:
+                            dest_dir_root = dst_dir
+                            rel = norm[idx + len(src_prefix):]
                             break
                     if dest_dir_root is not None:
                         # 目录成员（如 HF tokenizer 的 vocab.json/merges.txt）
@@ -1036,6 +1049,12 @@ def load(engine: str, model_key: str, device: str = "cpu", progress_cb=None):
         punct = _load_punctuator() if _has_punct() else None
         return SherpaEngine(rec, engine, punct=punct, provider=provider)
     if engine == "qwen3":
+        # 护栏：模型文件不完整（如历史版本下载器的目录提取 bug）时，
+        # ct2 的 C++ 层对缺失文件是硬崩而非 Python 异常——必须提前拦截
+        if not (d / "tokenizer" / "vocab.json").exists():
+            raise RuntimeError(
+                "Qwen3-ASR 模型文件不完整（缺少 tokenizer），请删除 "
+                f"{d} 后重新下载")
         def factory(hotwords: str, prov: str | None = None):
             # max_total_len/max_new_tokens 放宽默认值：VAD 块长 15 秒，
             # 中文密集语音约需百余输出 token，给 KV cache 留足预算

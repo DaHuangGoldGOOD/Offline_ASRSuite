@@ -208,3 +208,50 @@ if __name__ == "__main__":
             print(f"FAIL {_name}: {_e}")
     print(f"\n{len(_tests) - _failed}/{len(_tests)} passed")
     raise SystemExit(1 if _failed else 0)
+
+
+# ---------- _download_from_source：tarball 目录成员提取 ----------
+
+def _make_prefixed_tar(tar_path, top_dir):
+    """构造带顶层目录前缀的合成 tar.bz2（模拟 k2-fsa 发布包布局）。"""
+    import io
+    import tarfile
+    files = {
+        f"{top_dir}/tokenizer/vocab.json": '{"a": 1}',
+        f"{top_dir}/tokenizer/merges.txt": "b c",
+        f"{top_dir}/tokenizer/tokenizer_config.json": "{}",
+        f"{top_dir}/conv_frontend.onnx": "CFBINARY",
+    }
+    with tarfile.open(tar_path, "w:bz2") as tf:
+        for name, content in files.items():
+            data = content.encode()
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    return files
+
+
+def test_download_from_source_dir_members_with_top_prefix():
+    # 回归：目录前缀匹配必须穿透压缩包顶层目录
+    # （2026-11-11 线上事故：startswith 匹配不上顶层前缀，tokenizer 被
+    # 静默跳过，后续 ct2 原生层加载缺失目录直接闪退）
+    import tempfile
+    import tarfile
+    from pathlib import Path as P
+    import asr_engine
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = P(tmp)
+        tar_path = tmp / "pack.tar.bz2"
+        files = _make_prefixed_tar(tar_path, "sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25")
+        dest = tmp / "out"
+        entry = {"dir": "out"}
+        source = {
+            "tarball": str(tar_path),
+            "members": {"conv_frontend.onnx": "conv_frontend.onnx"},
+            "dir_members": {"tokenizer/": "tokenizer"},
+        }
+        asr_engine._download_from_source(source, entry, dest_dir=dest)
+        for rel, content in files.items():
+            base = rel.split("/", 1)[1]  # 去掉压缩包顶层目录
+            assert (dest / base).read_text() == content, base

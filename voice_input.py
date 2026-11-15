@@ -61,6 +61,7 @@ DEFAULTS = {
     "insert_mode": "paste", "beep": True, "device": "cuda",
     "silence": 2.5, "max_seconds": 60, "fx": None, "fy": None,
     "engine": DEFAULT_ENGINE, "voice_model": "2024-07-17", "prompt": "",
+    "punct_mode": "on",
 }
 RMS_VOICE = 0.012  # 高于此视为有人声
 # 明显没有输入框的前台窗口类（桌面/任务栏）：只复制不粘贴
@@ -77,6 +78,16 @@ _PUNCT_RULES = [
     (re.compile(r"!"), "！"),
 ]
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+# 无标点模式的去除集：全角标点直接去；ASCII 句点/逗号需保护数字（3.5 / 1,000）
+_PUNCT_STRIP_RE = re.compile(
+    r"[，。？！；：、．…“”‘’（）《》〈〉【】·—]+|(?<!\d)[,.?!;:]+(?!\d)|\s{2,}")
+
+
+def strip_punct(text: str) -> str:
+    """无标点模式：去掉模型输出的标点（数字间的小数点/千分位保留）。"""
+    text = _PUNCT_STRIP_RE.sub(" ", text)
+    return re.sub(r"\s+", " ", text).strip(" ,.?!;:")
 
 
 def normalize_punct(text: str) -> str:
@@ -376,6 +387,9 @@ class VoiceInput:
                 self._push_status("没听清，再试一次")
                 return
             text = normalize_punct(text)
+            if self.settings.get("punct_mode", "on") == "off":
+                # 无标点模式：停顿处的标点是模型自行推断的，口述场景宁缺勿错
+                text = strip_punct(text)
             self._insert(text)
             self._push_status(f"已输入 {len(text)} 字（{time.time() - t0:.1f}s）")
             self._beep(700, 60)
@@ -479,6 +493,11 @@ class VoiceInput:
                 pystray.MenuItem("CPU（不占显卡）", self._dev_cpu, radio=True,
                                  checked=lambda item: self.settings.get("device") == "cpu",
                                  enabled=lambda item: self._current_engine() == "whisper"))),
+            pystray.MenuItem("标点", pystray.Menu(
+                pystray.MenuItem("加标点（默认）", self._punct_on, radio=True,
+                                 checked=lambda item: self.settings.get("punct_mode", "on") == "on"),
+                pystray.MenuItem("无标点（口述宁缺勿错）", self._punct_off, radio=True,
+                                 checked=lambda item: self.settings.get("punct_mode") == "off"))),
             pystray.MenuItem("提示音", self._toggle_beep,
                              checked=lambda item: self.settings.get("beep", True)),
             pystray.MenuItem(lambda item:
@@ -574,6 +593,18 @@ class VoiceInput:
     def _toggle_beep(self, icon, item):
         self.settings["beep"] = not self.settings.get("beep", True)
         save_settings(self.settings)
+        icon.update_menu()
+
+    def _punct_on(self, icon, item):
+        self.settings["punct_mode"] = "on"
+        save_settings(self.settings)
+        self._push_status("标点：加标点")
+        icon.update_menu()
+
+    def _punct_off(self, icon, item):
+        self.settings["punct_mode"] = "off"
+        save_settings(self.settings)
+        self._push_status("标点：无标点")
         icon.update_menu()
 
     def _toggle_hotkey(self, icon, item):

@@ -18,6 +18,7 @@ sherpa-onnx 路线说明（sensevoice / paraformer 引擎）：
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -336,6 +337,14 @@ def _extract_runtime(tar_path: Path) -> None:
 
 # 子句聚合按句末标点切分；句内的逗号等次级标点交给 sub_split 按比例分配
 _CLAUSE_ENDERS = ("。", "！", "？", "；", "!", "?", ";", "…")
+
+
+def _sanitize_hotwords(prompt: str) -> str:
+    """Qwen3 的 hotwords 是热词偏置而非提示词：整句提示词会被模型复读进
+    转写结果（实测）。只保留逗号分隔的短语片段（单个 ≤20 字，最多 8 个）。"""
+    frags = re.split(r"[，,、；;。！？\n\t]+", prompt)
+    kept = [f.strip() for f in frags if 0 < len(f.strip()) <= 20]
+    return ",".join(kept[:8])
 
 
 def engine_label(engine: str) -> str:
@@ -880,7 +889,7 @@ class SherpaEngine:
         lang_name = self._lang_name(language or "")
         if self.engine == "qwen3":
             # 提示词框 → 逗号分隔热词（Qwen3 的 context 引导能力）
-            self._rebuild_for_hotwords((initial_prompt or "").strip())
+            self._rebuild_for_hotwords(_sanitize_hotwords(initial_prompt or ""))
         else:
             self._rebuild_for_language(language or "")
         samples = audio if isinstance(audio, np.ndarray) else _decode_audio(audio)

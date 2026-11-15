@@ -255,3 +255,44 @@ def test_download_from_source_dir_members_with_top_prefix():
         for rel, content in files.items():
             base = rel.split("/", 1)[1]  # 去掉压缩包顶层目录
             assert (dest / base).read_text() == content, base
+
+
+# ---------- _sanitize_hotwords：Qwen3 热词净化 ----------
+
+def test_sanitize_hotwords_keeps_short_phrases():
+    assert asr_engine._sanitize_hotwords("Arc, PTT, 语音输入") == "Arc,PTT,语音输入"
+
+
+def test_sanitize_hotwords_drops_long_sentences():
+    # 长句会被 Qwen3 复读进转写结果，必须丢弃
+    assert asr_engine._sanitize_hotwords("这是一段很长的提示词用来测试模型会不会把它复读进输出结果里") == ""
+
+
+def test_sanitize_hotwords_caps_count_and_length():
+    out = asr_engine._sanitize_hotwords("a,b,c,d,e,f,g,h,i,j")
+    assert len(out.split(",")) == 8  # 最多 8 个
+    out2 = asr_engine._sanitize_hotwords("x" * 25)
+    assert out2 == ""  # 超过 20 字的单片段丢弃
+    out3 = asr_engine._sanitize_hotwords("一二三四五六七八九十十一十二十三")  # 15 字，保留
+    assert out3 == "一二三四五六七八九十十一十二十三"
+
+
+def test_sanitize_hotwords_empty():
+    assert asr_engine._sanitize_hotwords("") == ""
+
+
+# ---------- voice_input.strip_punct：无标点模式 ----------
+
+def test_strip_punct_removes_chinese_punct():
+    import voice_input
+    assert voice_input.strip_punct("大家好。今天测试，可以吗？") == "大家好 今天测试 可以吗"
+
+
+def test_strip_punct_protects_numbers():
+    import voice_input
+    assert voice_input.strip_punct("价格是3.5元，共1,000份。") == "价格是3.5元 共1,000份"
+
+
+def test_strip_punct_english_text():
+    import voice_input
+    assert voice_input.strip_punct("Hello, world. Test!") == "Hello world Test"

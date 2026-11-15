@@ -189,13 +189,13 @@ def main():
     parser.add_argument(
         "--engine",
         default=os.environ.get("ASR_ENGINE", "sensevoice"),
-        help=f"识别引擎: {'/'.join(asr_engine.ENGINES)}，默认 whisper（env: ASR_ENGINE）",
+        help=f"识别引擎: {'/'.join(asr_engine.ENGINES)}，默认 sensevoice（env: ASR_ENGINE）",
     )
     parser.add_argument(
         "--model",
         default=os.environ.get("WHISPER_MODEL", ""),
-        help="模型名: whisper 为 tiny/base/small/medium 等，"
-             "其他引擎见托盘/README；留空用引擎默认档",
+        help="模型档位，留空用引擎默认档"
+             "（各引擎档位见 README、GUI 下拉或语音输入托盘）",
     )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)

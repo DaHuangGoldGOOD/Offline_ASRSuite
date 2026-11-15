@@ -2,7 +2,15 @@
 
 **完全离线的语音工具箱**：批量转写 / 实时语音输入 / Premiere 轨道字幕 / HTTP API。
 
-支持三个可切换的本地识别引擎：[Whisper](https://github.com/openai/whisper)、[SenseVoice](https://github.com/FunAudioLLM/SenseVoice)（中文准确率比 Whisper 提升约 50%，CPU 即可实时）、[Paraformer](https://github.com/modelscope/FunASR)（中英混合稳定高精度），全部识别在本地 GPU / CPU 上完成——**不上传任何音频、无需任何 API Key**，模型下载完成断网也能用。内置中文标点引导与归一化、Premiere 一键导入的轨道字幕导出、不抢焦点的悬浮窗语音输入。
+支持四个可切换的本地识别引擎：[SenseVoice](https://github.com/FunAudioLLM/SenseVoice)（**默认引擎**，中文准确率比 Whisper 提升约 50%，CPU 即可实时）、[Paraformer](https://github.com/modelscope/FunASR)（中英混合稳定高精度）、[Qwen3-ASR](https://github.com/k2-fsa/sherpa-onnx)（LLM 底座上下文纠错、支持 30 种语言与热词，onnx 版由 sherpa-onnx 发布）、[Whisper](https://github.com/openai/whisper)（多语言通用、可英译），全部识别在本地 GPU / CPU 上完成——**不上传任何音频、无需任何 API Key**，模型下载完成断网也能用。内置中文标点引导与归一化、Premiere 一键导入的轨道字幕导出、不抢焦点的悬浮窗语音输入（带停顿压缩与无标点模式）。
+
+## 新版本亮点
+
+- **四个本地引擎随时切换**：SenseVoice（默认）/ Paraformer / Qwen3-ASR / Whisper，GUI 下拉框、语音输入托盘、HTTP API 三处入口联动，输出结构统一，字幕断句与 PR 字幕对所有引擎生效
+- **新增 Qwen3-ASR**：LLM 底座上下文纠错，30 种语言、方言表现强；提示词框即逗号分隔热词，专有名词识别明显改善
+- **Whisper 提速约 5 倍、零 PyTorch**：切换 faster-whisper（ctranslate2）推理，GPU 零门槛（补装两个 pip 包即用），依赖体积大幅缩小
+- **语音输入抗误断句**：停顿压缩分级保护——思考停顿压缩、句子边界停顿原样保留；另有**无标点**模式（口述宁缺勿错）
+- **轻量版发布包**：Whisper 推理栈（约 200MB）与主程序分离，SenseVoice / Paraformer / Qwen3 开箱即用，首次切到 Whisper 时自动补齐运行库
 
 ## 功能一览
 
@@ -22,13 +30,13 @@
 
 ## 快速开始
 
-你可以直接从网盘下载打包好的程序，或者是跟着下面的提示在自己的电脑上部署。
-已打包程序下载地址：https://pan.baidu.com/s/1lEtp4X9YcuGYnLZNyQMJGw?pwd=6gs9 提取码: 6gs9 
+你可以直接从 GitHub Releases 下载打包好的程序（约 300MB），也可以跟着下面的提示在自己的电脑上部署。
+下载地址：https://github.com/DaHuangGoldGOOD/Offline_ASRSuite/releases
 
 部署方法：
 
 ```bat
-git clone https://github.com/<DaHuangGoldGOOD>/Offline_ASRSuite.git
+git clone https://github.com/DaHuangGoldGOOD/Offline_ASRSuite.git
 cd Offline_ASRSuite
 setup.bat
 ```
@@ -50,15 +58,15 @@ setup.bat
 
 > 提示：双击 `.py` 文件是不会运行程序的（Python 脚本需要解释器），请用上面的命令，或按「打包成 EXE」章节做成双击即用的 exe。
 
-首次启动对应功能时会自动下载所需模型到 `models\` 目录（Whisper 为 ctranslate2 格式、SenseVoice/Paraformer 均走 hf-mirror，失败自动切换备用源），之后即可完全离线使用。
+首次启动对应功能时会自动下载所需模型到 `models\` 目录（Whisper 为 ctranslate2 格式、SenseVoice/Paraformer 走 hf-mirror，失败自动切换备用源；Qwen3-ASR 仅 sherpa-onnx GitHub Releases 单源，约 0.9GB，慢网络请耐心等待），之后即可完全离线使用。
 
 ## 功能说明
 
 ### 批量语音转写 + PR字幕（gui.py）
 
 - **添加文件 / 添加文件夹 / 直接拖入窗口**：文件夹递归扫描音视频文件（mp3/wav/flac/m4a/mp4/mkv/mov 等），自动去重
-- **一键批量**：转写跑在后台线程，列表实时显示每个文件的状态与耗时；双击某行可在资源管理器中定位输出文件
-- **识别引擎**：下拉选择 Whisper / SenseVoice / Paraformer，模型档位随引擎联动；SenseVoice / Paraformer 走 CPU 实时推理，不占显存
+- **一键批量**：转写跑在后台线程，列表实时显示每个文件的状态与耗时，可随时停止（当前文件完成后生效）；双击某行可在资源管理器中定位输出文件，也可用「打开输出目录」按钮一键直达
+- **识别引擎**：下拉选择 SenseVoice（默认）/ Paraformer / Qwen3-ASR / Whisper，模型档位随引擎联动（下拉项用 ✓ 标注已下载状态与体积）；SenseVoice / Paraformer / Qwen3-ASR 走 CPU int8 推理，不占显存（Qwen3 较慢但更准），Whisper 走 GPU 加速
 - **输出格式**：`txt` / `srt` / `vtt` / `tsv` / `json` 按需勾选，默认写入 `outputs\`
 - **字幕自动断句**：`srt` / `vtt` / `prxml` 会按标点把 Whisper 拼在一起的长句自动拆成短字幕（默认单条 ≤16 字，PR 参数面板可调 8-80），时间按字数比例分配；`txt` / `json` / `tsv` 保持 Whisper 原始分段，方便二次处理
 - **提示词（可选，非必填）**：界面上的"提示词"留空时按 Whisper 原始行为输出（不引导）；填写后可引导专有名词、标点与简繁风格，例如「以下是关于音游 Arc 和 PTT 评分系统的普通话讲解，用简体中文和中文标点。」把关键词自然写进一句话里即可。注意与语音输入不同——批量转写不会自动套用引导语，要不要引导完全由这里决定
@@ -67,11 +75,12 @@ setup.bat
 
 ### 语音输入（voice_input.py）
 
-- 点击悬浮窗麦克风按钮开始说话；**再次点击**或**停顿 2.5 秒**自动停止转写
-- **停顿压缩 + 无标点模式**：模型会按声学停顿自行加标点，句中思考停顿容易被误判成句子结束。语音输入默认开启**停顿压缩**（送识别前把句中 0.35 秒以上的停顿压到 0.18 秒——长停顿证据消失、降调保留，实测能消除词中误断句，且转写更快）；托盘「标点」里还可切**无标点**模式（输出纯文本，数字小数点/千分位不受影响），「停顿压缩」也可在托盘关闭
+- 点击悬浮窗麦克风按钮或按全局热键 **F9** 开始说话（按一下开、再按一下停）；**停顿 2.5 秒**也会自动停止转写
+- **停顿压缩 + 无标点模式**：模型会按声学停顿自行加标点，句中思考停顿容易被误判成句子结束。语音输入默认开启**停顿压缩**，并按停顿时长分级保护：短于 0.35 秒不动；0.35~0.7 秒（口述思考停顿区间）压到 0.18 秒，误断句的声学证据消失；不短于 0.7 秒视为句子边界**原样保留**（句号不被压掉）；头尾长静音始终裁剪，转写更快。托盘「标点」里还可切**无标点**模式（输出纯文本，数字小数点/千分位不受影响），「停顿压缩」也可在托盘关闭
 - 识别文字自动**粘贴到当前正在打字的窗口**——悬浮窗使用 Windows NOACTIVATE 样式，点击不抢焦点，文字必然落在正确的输入框；前台是桌面（无输入框）时只复制到剪贴板
+- 悬浮窗位置可随意摆放（按住文字区拖动），位置自动记忆
 - **中文优化**：SenseVoice 引擎自带标点（默认引擎）；Whisper 引擎用提示词引导「简体中文 + 中文标点」；识别结果标点归一化（英文 `, ? ! .` 自动转中文，小数点/千分位/时间不受影响）
-- **托盘菜单**：识别语言、输入方式（粘贴/逐字键入）、识别引擎（SenseVoice/Whisper/Paraformer）、识别模型（随引擎联动）、模型设备（仅 Whisper 引擎，显卡或 CPU）、热键开关、暂停
+- **托盘菜单**：状态行、识别语言（按引擎分组列出，仅当前引擎支持的语言可选）、输入方式（粘贴/逐字键入）、识别引擎（SenseVoice/Paraformer/Qwen3-ASR/Whisper）、识别模型（随引擎联动）、模型设备（仅 Whisper 引擎，显卡或 CPU）、标点（加标点/无标点）、停顿压缩开关、提示音、热键开关、暂停监听、重新打开麦克风
 - 从头未说话自动取消、太短或纯静音忽略，不会误出字
 
 ### HTTP API（server.py）
@@ -81,9 +90,9 @@ curl -F "file=@audio.mp3" -F "language=zh" http://127.0.0.1:8000/transcribe
 # {"text": "识别结果……", "elapsed_seconds": 1.2}
 ```
 
-启动时可用 `--engine sensevoice` 等切换识别引擎（`/health` 会返回 engine 字段）；`task=translate` 仅 Whisper 引擎支持。
+启动参数：`python server.py --engine sensevoice --model <模型档，留空用引擎默认> --host 127.0.0.1 --port 8000`，也可用环境变量 `ASR_ENGINE` / `WHISPER_MODEL`；`GET /health` 返回 engine / model / device / gpu_name；`task=translate` 仅 Whisper 引擎支持。
 
-`response_format` 支持 `json` / `verbose_json` / `txt` / `srt` / `vtt` / `tsv` / `prxml`。浏览器打开 `http://127.0.0.1:8000/docs` 有可视化调试页。服务默认只监听本机、无鉴权，请勿直接暴露公网。
+`POST /transcribe` 除 `file` / `language` / `task` / `initial_prompt`（提示词，按引擎生效）外，还接受 `sub_max_chars`（字幕单条最大字数，srt/vtt/prxml 断句用）与 prxml 样式参数（`fps` / `pr_width` / `pr_height` / `pr_font` / `pr_font_size` / `pr_stroke_width`）。`response_format` 支持 `json` / `verbose_json` / `txt` / `srt` / `vtt` / `tsv` / `prxml`。浏览器打开 `http://127.0.0.1:8000/docs` 有可视化调试页（全部参数带说明）。服务默认只监听本机、无鉴权，请勿直接暴露公网。
 
 ## 识别引擎与模型选择
 
@@ -165,7 +174,7 @@ Whisper 档位参考（GPU）：
 
 说明：
 
-- 产物在 `dist\WhisperSuite\`，该文件夹就是最终发布目录（两个 exe 共用一份 `_internal` 运行库，整体约 4.1GB）
+- 产物在 `dist\WhisperSuite\`，该文件夹就是最终发布目录（两个 exe 共用一份 `_internal` 运行库；对外发布的轻量版整体约 300MB，压缩后上传 GitHub Releases 即可）
 - 默认**只换 exe 本体、不动运行库**——没升级依赖就不需要重复拷贝；升级了 pip 依赖或新增第三方库时加 `--with-runtime` 连 `_internal` 一起覆盖
 - `build\` 是 PyInstaller 的分析缓存（几个 GB），保留它后续打包只需 1-2 分钟；不需要时可整个删掉
 - PyInstaller 不在 `requirements.txt` 里（打包是可选步骤）：首次打包前执行 `.venv\Scripts\pip install pyinstaller` 即可
@@ -180,15 +189,21 @@ Offline_ASRSuite\
 ├── floating_bar.py      # 语音输入悬浮窗
 ├── pr_xml.py            # Premiere 轨道字幕 XML 生成器
 ├── server.py            # HTTP API 服务
-├── asr_engine.py        # 识别引擎适配层（Whisper/SenseVoice/Paraformer 下载、加载、统一转写）
+├── asr_engine.py        # 识别引擎适配层（Whisper/SenseVoice/Paraformer/Qwen3 下载、加载、统一转写）
+├── writers.py           # txt/srt/vtt/tsv/json 输出（复刻 whisper 官方写出器，轻量版零 torch）
 ├── sub_split.py         # 字幕断句（srt/vtt/prxml 共用）
 ├── transcribe.bat       # whisper 命令行透传
 ├── setup.bat            # 一键部署（建 .venv / 装依赖 / 提取 ffmpeg）
 ├── fetch_ffmpeg.py      # setup.bat 辅助脚本
 ├── repackage.py         # 增量打包 exe（见「打包成免安装 EXE」）
-├── test_sub_split.py    # sub_split 单元测试
+├── build_runtime_pack.py  # 制作 Whisper 运行库包（轻量版按需下载用）
+├── apply_gpu_runtime.py   # sherpa 系引擎 GPU 实验工具（见「GPU 加速」，当前勿启用）
+├── lite_sim_test.py       # 轻量版环境端到端模拟测试
+├── test_sub_split.py / test_writers.py / test_asr_engine.py   # 单元测试
 ├── requirements.txt     # 运行依赖（requirements-dev.txt 为测试依赖）
 ├── ASRWrite.ico / VoiceInput.ico / mic.png / background.png   # 界面素材
+├── models\              # 识别模型与 Whisper 运行库包（首次使用自动下载）
+├── runtime\             # 轻量版 Whisper 运行库解压目录（自动生成）
 ├── samples\             # 测试音频
 └── outputs\             # 默认转写输出目录
 ```

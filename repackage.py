@@ -1,6 +1,6 @@
 """增量打包：只构建并替换 dist\\WhisperSuite 里的 exe 本体。
 
-运行库 _internal（torch CUDA 库等约 4GB）默认完全不动——没升级依赖就
+运行库 _internal 默认完全不动——没升级依赖就
 不需要重新拷贝，WhisperSuite 里本来就有一份。
 
 用法（在项目根目录）:

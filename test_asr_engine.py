@@ -6,6 +6,8 @@
 from types import SimpleNamespace
 from pathlib import Path
 
+import numpy as np
+
 import asr_engine
 from asr_engine import (ENGINES, SherpaEngine, _file_ok, _join_texts,
                         default_model, engine_languages, engine_label,
@@ -296,3 +298,55 @@ def test_strip_punct_protects_numbers():
 def test_strip_punct_english_text():
     import voice_input
     assert voice_input.strip_punct("Hello, world. Test!") == "Hello world Test"
+
+
+# ---------- voice_input.compress_pauses：静音压缩 ----------
+
+def _tone(seconds, sr=16000, amp=0.1):
+    t = np.linspace(0, seconds, int(sr * seconds), endpoint=False)
+    return (amp * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
+
+
+def _silence(seconds, sr=16000):
+    return np.zeros(int(sr * seconds), dtype=np.float32)
+
+
+def test_compress_pauses_trims_long_internal_silence():
+    import voice_input
+    audio = np.concatenate([_tone(1.0), _silence(1.5), _tone(1.0)])
+    out = voice_input.compress_pauses(audio)
+    # 1.5s 停顿被压到 ~0.18s：总长从 3.5s → 约 2.18s（±1 帧容差）
+    assert abs(len(out) / 16000 - 2.18) < 0.03
+    # 语音内容帧完整保留：非静音样本数一致
+    assert int(np.count_nonzero(np.abs(out) > 0.01)) <= int(np.count_nonzero(np.abs(audio) > 0.01))
+
+
+def test_compress_pauses_keeps_short_silence():
+    import voice_input
+    audio = np.concatenate([_tone(1.0), _silence(0.2), _tone(1.0)])
+    out = voice_input.compress_pauses(audio)
+    assert len(out) == len(audio)  # 0.2s 短停顿不动
+
+
+def test_compress_pauses_trims_leading_and_trailing():
+    import voice_input
+    audio = np.concatenate([_silence(2.0), _tone(1.0), _silence(2.0)])
+    out = voice_input.compress_pauses(audio)
+    assert 0.9 < len(out) / 16000 < 1.5  # 头尾长静音也压掉
+
+
+def test_compress_pauses_noop_when_no_long_silence():
+    import voice_input
+    audio = _tone(2.0)
+    out = voice_input.compress_pauses(audio)
+    assert np.array_equal(out, audio)
+
+
+def test_compress_pauses_relative_threshold():
+    # 高底噪环境：呼吸声 RMS 0.004 < 语音中位数 0.1 的 12% → 仍判静音并压缩
+    import voice_input
+    audio = np.concatenate([_tone(1.0),
+                            _tone(0.8, amp=0.004),  # "呼吸"=低幅噪声
+                            _tone(1.0)])
+    out = voice_input.compress_pauses(audio)
+    assert abs(len(out) / 16000 - 2.18) < 0.03

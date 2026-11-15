@@ -61,7 +61,7 @@ DEFAULTS = {
     "insert_mode": "paste", "beep": True, "device": "cuda",
     "silence": 2.5, "max_seconds": 60, "fx": None, "fy": None,
     "engine": DEFAULT_ENGINE, "voice_model": "2024-07-17", "prompt": "",
-    "punct_mode": "on",
+    "punct_mode": "on", "compress_pauses": True,
 }
 RMS_VOICE = 0.012  # 高于此视为有人声
 # 明显没有输入框的前台窗口类（桌面/任务栏）：只复制不粘贴
@@ -88,6 +88,46 @@ def strip_punct(text: str) -> str:
     """无标点模式：去掉模型输出的标点（数字间的小数点/千分位保留）。"""
     text = _PUNCT_STRIP_RE.sub(" ", text)
     return re.sub(r"\s+", " ", text).strip(" ,.?!;:")
+
+
+def compress_pauses(audio: np.ndarray, sr: int = SAMPLE_RATE,
+                    frame_ms: int = 20, max_pause_s: float = 0.35,
+                    keep_s: float = 0.18) -> np.ndarray:
+    """静音压缩：把句中超过 max_pause_s 的静音/呼吸段压到 keep_s。
+
+    目的：思考停顿的"长停顿"是模型误判句子结束、强行加标点的主要声学
+    证据；压缩后证据消失，而真句尾的降调语调保留（句号仍能正确输出）。
+    阈值取语音段 RMS 中位数的 12%（相对值，适配不同底噪环境）。
+    """
+    frame = int(sr * frame_ms / 1000)
+    n = len(audio) // frame
+    if n < 3:
+        return audio
+    rms = np.sqrt((audio[:n * frame].reshape(n, frame) ** 2).mean(axis=1))
+    speech = rms[rms > 0.01]
+    thr = max(0.004, float(np.median(speech)) * 0.12) if speech.size else 0.01
+    silent = rms < thr
+    keep_n = max(1, int(keep_s * 1000 / frame_ms))
+    max_n = int(max_pause_s * 1000 / frame_ms)
+
+    keep_mask = np.ones(n, dtype=bool)  # False = 该帧被压缩掉
+    i = 0
+    while i < n:
+        if not silent[i]:
+            i += 1
+            continue
+        j = i
+        while j < n and silent[j]:
+            j += 1
+        if j - i > max_n:  # 超长停顿：保留开头 keep_n 帧
+            keep_mask[i + keep_n:j] = False
+        i = j
+    if keep_mask.all():
+        return audio
+    # 按保留帧重建音频（每帧 frame 个样本，向量化展开）
+    idx = (np.nonzero(keep_mask)[0][:, None] * frame
+           + np.arange(frame)[None, :]).reshape(-1)
+    return audio[idx]
 
 
 def normalize_punct(text: str) -> str:
@@ -364,6 +404,11 @@ class VoiceInput:
                 self._push_status("太短或无声，已忽略")
                 return
             t0 = time.time()
+            if self.settings.get("compress_pauses", True):
+                # 停顿压缩：思考停顿的长静音是模型误判句子结束、强行加
+                # 标点的主要声学证据，压缩后（压到 0.18s）证据消失，
+                # 真句尾的降调保留、句号不受影响
+                audio = compress_pauses(audio)
             # 提示词引导：Whisper 用 conditioning（中文默认引导简体+中文标点），
             # Qwen3 映射为逗号分隔热词；其余引擎不支持，不传
             prompt = (self.settings.get("prompt") or "").strip()
@@ -498,6 +543,8 @@ class VoiceInput:
                                  checked=lambda item: self.settings.get("punct_mode", "on") == "on"),
                 pystray.MenuItem("无标点（口述宁缺勿错）", self._punct_off, radio=True,
                                  checked=lambda item: self.settings.get("punct_mode") == "off"))),
+            pystray.MenuItem("停顿压缩（防思考停顿误断句）", self._toggle_compress,
+                             checked=lambda item: self.settings.get("compress_pauses", True)),
             pystray.MenuItem("提示音", self._toggle_beep,
                              checked=lambda item: self.settings.get("beep", True)),
             pystray.MenuItem(lambda item:
@@ -605,6 +652,12 @@ class VoiceInput:
         self.settings["punct_mode"] = "off"
         save_settings(self.settings)
         self._push_status("标点：无标点")
+        icon.update_menu()
+
+    def _toggle_compress(self, icon, item):
+        self.settings["compress_pauses"] = not self.settings.get("compress_pauses", True)
+        save_settings(self.settings)
+        self._push_status("停顿压缩：" + ("开" if self.settings["compress_pauses"] else "关"))
         icon.update_menu()
 
     def _toggle_hotkey(self, icon, item):

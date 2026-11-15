@@ -92,12 +92,15 @@ def strip_punct(text: str) -> str:
 
 def compress_pauses(audio: np.ndarray, sr: int = SAMPLE_RATE,
                     frame_ms: int = 20, max_pause_s: float = 0.35,
-                    keep_s: float = 0.18) -> np.ndarray:
-    """静音压缩：把句中超过 max_pause_s 的静音/呼吸段压到 keep_s。
+                    preserve_s: float = 0.7, keep_s: float = 0.18) -> np.ndarray:
+    """静音压缩（按停顿时长分级，保护句子边界）：
 
-    目的：思考停顿的"长停顿"是模型误判句子结束、强行加标点的主要声学
-    证据；压缩后证据消失，而真句尾的降调语调保留（句号仍能正确输出）。
-    阈值取语音段 RMS 中位数的 12%（相对值，适配不同底噪环境）。
+    - 停顿 < max_pause_s：不动（本就不会触发误断句）；
+    - max_pause_s ≤ 停顿 < preserve_s（口述时的"略微停顿/思考停顿"区间）：
+      压到 keep_s——误断句的声学证据消失，句子保持完整；
+    - 停顿 ≥ preserve_s：视为句子边界，**原样保留**（句号不受影响）；
+    - 整条录音的头/尾长静音始终裁剪（无信息且加快转写）。
+    静音阈值取语音段 RMS 中位数的 12%（相对值，适配不同底噪环境）。
     """
     frame = int(sr * frame_ms / 1000)
     n = len(audio) // frame
@@ -105,10 +108,12 @@ def compress_pauses(audio: np.ndarray, sr: int = SAMPLE_RATE,
         return audio
     rms = np.sqrt((audio[:n * frame].reshape(n, frame) ** 2).mean(axis=1))
     speech = rms[rms > 0.01]
-    thr = max(0.004, float(np.median(speech)) * 0.12) if speech.size else 0.01
+    speech_med = float(np.median(speech)) if speech.size else 0.0
+    thr = max(0.004, speech_med * 0.12) if speech.size else 0.01
     silent = rms < thr
     keep_n = max(1, int(keep_s * 1000 / frame_ms))
-    max_n = int(max_pause_s * 1000 / frame_ms)
+    min_n = int(max_pause_s * 1000 / frame_ms)
+    preserve_n = int(preserve_s * 1000 / frame_ms)
 
     keep_mask = np.ones(n, dtype=bool)  # False = 该帧被压缩掉
     i = 0
@@ -119,8 +124,15 @@ def compress_pauses(audio: np.ndarray, sr: int = SAMPLE_RATE,
         j = i
         while j < n and silent[j]:
             j += 1
-        if j - i > max_n:  # 超长停顿：保留开头 keep_n 帧
-            keep_mask[i + keep_n:j] = False
+        run = j - i
+        if run <= min_n:
+            pass  # 短停顿：不处理
+        elif i == 0 or j == n:
+            keep_mask[i + keep_n:j] = False  # 头尾长静音：裁剪（无信息且加快转写）
+        elif run >= preserve_n:
+            pass  # 句子边界停顿：原样保留（句号安全）
+        else:
+            keep_mask[i + keep_n:j] = False  # 思考停顿区间：压缩
         i = j
     if keep_mask.all():
         return audio

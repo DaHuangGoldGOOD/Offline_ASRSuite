@@ -311,14 +311,20 @@ def _silence(seconds, sr=16000):
     return np.zeros(int(sr * seconds), dtype=np.float32)
 
 
-def test_compress_pauses_trims_long_internal_silence():
+def test_compress_pauses_trims_thinking_pause():
+    import voice_input
+    # 0.5s 落在压缩区间 [0.35, 0.7)：压到 ~0.18s
+    audio = np.concatenate([_tone(1.0), _silence(0.5), _tone(1.0)])
+    out = voice_input.compress_pauses(audio)
+    assert abs(len(out) / 16000 - 2.18) < 0.03
+
+
+def test_compress_pauses_preserves_sentence_boundary_pause():
+    # >=0.7s 的停顿视为句子边界，原样保留（句号安全）
     import voice_input
     audio = np.concatenate([_tone(1.0), _silence(1.5), _tone(1.0)])
     out = voice_input.compress_pauses(audio)
-    # 1.5s 停顿被压到 ~0.18s：总长从 3.5s → 约 2.18s（±1 帧容差）
-    assert abs(len(out) / 16000 - 2.18) < 0.03
-    # 语音内容帧完整保留：非静音样本数一致
-    assert int(np.count_nonzero(np.abs(out) > 0.01)) <= int(np.count_nonzero(np.abs(audio) > 0.01))
+    assert len(out) == len(audio)
 
 
 def test_compress_pauses_keeps_short_silence():
@@ -346,7 +352,7 @@ def test_compress_pauses_relative_threshold():
     # 高底噪环境：呼吸声 RMS 0.004 < 语音中位数 0.1 的 12% → 仍判静音并压缩
     import voice_input
     audio = np.concatenate([_tone(1.0),
-                            _tone(0.8, amp=0.004),  # "呼吸"=低幅噪声
+                            _tone(0.5, amp=0.004),  # "呼吸"=低幅噪声
                             _tone(1.0)])
     out = voice_input.compress_pauses(audio)
     assert abs(len(out) / 16000 - 2.18) < 0.03

@@ -61,7 +61,7 @@ DEFAULTS = {
     "insert_mode": "paste", "beep": True, "device": "cuda",
     "silence": 2.5, "max_seconds": 60, "fx": None, "fy": None,
     "engine": DEFAULT_ENGINE, "voice_model": "2024-07-17", "prompt": "",
-    "punct_mode": "on", "compress_pauses": True,
+    "punct_mode": "on", "compress_pauses": True, "keep_recordings": True,
 }
 RMS_VOICE = 0.012  # 高于此视为有人声
 # 明显没有输入框的前台窗口类（桌面/任务栏）：只复制不粘贴
@@ -140,6 +140,17 @@ def compress_pauses(audio: np.ndarray, sr: int = SAMPLE_RATE,
     idx = (np.nonzero(keep_mask)[0][:, None] * frame
            + np.arange(frame)[None, :]).reshape(-1)
     return audio[idx]
+
+
+# 测试专用录音留存（不入库的本地模块 rec_keep.py）：模块存在时启用并显示
+# 托盘项；发布构建 / 新 clone 没有此文件 → 空实现回退，无录音能力、无菜单项
+try:
+    from rec_keep import save_recording as _save_recording
+    _REC_ENABLED = True
+except ImportError:
+    def _save_recording(audio, sr):
+        pass
+    _REC_ENABLED = False
 
 
 def normalize_punct(text: str) -> str:
@@ -416,6 +427,8 @@ class VoiceInput:
                 self._push_status("太短或无声，已忽略")
                 return
             t0 = time.time()
+            if self.settings.get("keep_recordings", True):
+                _save_recording(audio, SAMPLE_RATE)  # 原始音频（压缩前），离线复现用
             if self.settings.get("compress_pauses", True):
                 # 停顿压缩：思考停顿的长静音是模型误判句子结束、强行加
                 # 标点的主要声学证据，压缩后（压到 0.18s）证据消失，
@@ -448,7 +461,8 @@ class VoiceInput:
                 # 无标点模式：停顿处的标点是模型自行推断的，口述场景宁缺勿错
                 text = strip_punct(text)
             self._insert(text)
-            self._push_status(f"已输入 {len(text)} 字（{time.time() - t0:.1f}s）")
+            self._push_status(
+                f"已输入 {len(text)} 字（{time.time() - t0:.1f}s，音频 {dur:.1f}s）")
             self._beep(700, 60)
         except Exception as e:
             self._push_status(f"出错: {e}")
@@ -557,6 +571,10 @@ class VoiceInput:
                                  checked=lambda item: self.settings.get("punct_mode") == "off"))),
             pystray.MenuItem("停顿压缩（防思考停顿误断句）", self._toggle_compress,
                              checked=lambda item: self.settings.get("compress_pauses", True)),
+            *([pystray.MenuItem("保留录音（最近30条，复现测试用）",
+                                self._toggle_recordings,
+                                checked=lambda item: self.settings.get("keep_recordings", True))]
+              if _REC_ENABLED else []),
             pystray.MenuItem("提示音", self._toggle_beep,
                              checked=lambda item: self.settings.get("beep", True)),
             pystray.MenuItem(lambda item:
@@ -670,6 +688,12 @@ class VoiceInput:
         self.settings["compress_pauses"] = not self.settings.get("compress_pauses", True)
         save_settings(self.settings)
         self._push_status("停顿压缩：" + ("开" if self.settings["compress_pauses"] else "关"))
+        icon.update_menu()
+
+    def _toggle_recordings(self, icon, item):
+        self.settings["keep_recordings"] = not self.settings.get("keep_recordings", True)
+        save_settings(self.settings)
+        self._push_status("保留录音：" + ("开" if self.settings["keep_recordings"] else "关"))
         icon.update_menu()
 
     def _toggle_hotkey(self, icon, item):

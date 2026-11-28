@@ -9,6 +9,7 @@ dist/
 
 # ==== 个人数据与运行产物（转写文稿是你的工作内容，别传上去）====
 outputs/
+voice_recordings/
 *.log
 gui_settings.json
 voice_input_settings.json
@@ -30,3 +31,6 @@ CLAUDE.md
 dist_packs/
 runtime/
 lite_site/
+
+# ==== 本地测试专用模块（录音留存，发布不含，见 rec_keep.py 头注释）====
+rec_keep.py

@@ -131,6 +131,23 @@ def deploy(name: str, with_runtime: bool):
     print(f"[{name}] 完成：dist\\WhisperSuite\\{name}.exe")
 
 
+def _warn_upload_unsafe():
+    """发布目录若兼作过测试运行目录，会残留个人数据——上传/压缩 zip 前必须移出。
+
+    只警告不自动删：voice_recordings 里的录音是测试复现的原始素材，删了不可再生。"""
+    unsafe = []
+    rec = SUITE / "voice_recordings"
+    if rec.is_dir():
+        n = len(list(rec.glob("rec_*.wav")))
+        unsafe.append(f"voice_recordings/（{n} 条测试录音，个人语音数据）")
+    unsafe += [p.name for p in SUITE.glob("*.log")]
+    unsafe += [p.name for p in SUITE.glob("*settings.json")]
+    if unsafe:
+        print("\n⚠️ 发布目录内发现个人数据/运行残留，上传或打包 zip 前先移出：")
+        for item in unsafe:
+            print(f"   - {item}")
+
+
 def main():
     parser = argparse.ArgumentParser(description="增量打包 WhisperSuite 的 exe（只换程序本体）")
     # 不用 choices：argparse 在 nargs="*" + choices + 缺省参数时会把空列表
@@ -154,6 +171,7 @@ def main():
     for name in names:
         build(name, args.clean, args.lite)
         deploy(name, args.with_runtime)
+    _warn_upload_unsafe()
     print("完成。dist\\WhisperSuite 即为最终发布目录。")
 
 

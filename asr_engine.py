@@ -556,7 +556,10 @@ def _download_parallel(url: str, part: Path, total: int, progress_cb=None,
     import tempfile
 
     chunk = (total + n_conn - 1) // n_conn
-    with tempfile.TemporaryDirectory(prefix="asr_par_") as tmp:
+    # ignore_cleanup_errors：Windows 上杀软常在清理时仍占用刚写完的大分片，
+    # 清理失败不能连累下载成果（残留目录交给系统临时目录清理）
+    with tempfile.TemporaryDirectory(prefix="asr_par_",
+                                     ignore_cleanup_errors=True) as tmp:
         tmp = Path(tmp)
         done_bytes = [0]
         lock = threading.Lock()
@@ -589,7 +592,11 @@ def _download_from_source(source: dict, entry: dict, progress_cb=None,
     if "tarball" in source:
         members = source["members"]
         dir_members = source.get("dir_members") or {}  # {"tokenizer/": "tokenizer"}
-        with tempfile.TemporaryDirectory(prefix="asr_dl_") as tmp:
+        # ignore_cleanup_errors：杀软扫描刚写完的大 tar 包常导致清理期
+        # PermissionError——解包已完成的成果不能被清理失败连累（曾致
+        # "下载 100% 后加载仍失败"的假性无限加载）
+        with tempfile.TemporaryDirectory(prefix="asr_dl_",
+                                         ignore_cleanup_errors=True) as tmp:
             tar_path = Path(tmp) / "model.tar.bz2"
             # tarball 字段是本地已有文件时直接复用（重试省去 878MB 重下）
             if Path(source["tarball"]).is_file():
@@ -646,6 +653,10 @@ def _ensure_package(entry: dict, progress_cb=None) -> None:
     d = MODEL_DIR / entry["dir"]
     if all(_file_ok(d / f) for f in entry["files"]):
         return
+    # 下载可能耗时数分钟（GB 级 tar 包），必须让用户知道卡住的原因；
+    # 进度条本体只报字节数，看不出在下载哪个模型
+    print(f"[asr_engine] 模型缺失，开始下载补齐: {entry['dir']} "
+          f"（下载期间托盘会显示进度，完成后自动继续加载）")
     last_err: Exception | None = None
     for source in entry["sources"]:
         try:
@@ -711,6 +722,16 @@ class WhisperEngine:
         return {"text": _join_texts(s["text"] for s in segments),
                 "segments": segments,
                 "language": getattr(info, "language", None) or language or "zh"}
+
+
+def _direct_decode_limit(engine: str) -> float:
+    """语音输入档（want_timestamps=False）免 VAD 整段直解的时长上限。
+
+    Qwen3 上限与 VAD 块长一致（15s）：等价单个合法块，KV cache 预算
+    （max_total_len=1024）不变；其余引擎沿用 30s。此前 Qwen3 被排除在
+    直解外、一律 VAD 分块（0.4s 判线），句中思考停顿（停顿压缩"句界
+    保护档"保留的 ≥0.7s 静音）必然被切成两段，块尾各自收句号。"""
+    return 15.0 if engine == "qwen3" else 30.0
 
 
 class SherpaEngine:
@@ -836,9 +857,9 @@ class SherpaEngine:
 
         duration = samples.size / 16000.0
         lang = ""
-        if not want_timestamps and duration <= 30.0 and self.engine != "qwen3":
-            # 语音输入档：整段直接解码，免 VAD 开销
-            # （Qwen3 走 LLM 解码，整段音频会超出 KV cache 预算，必须分块）
+        if not want_timestamps and duration <= _direct_decode_limit(self.engine):
+            # 语音输入档：整段直接解码，免 VAD 开销与块边界强断句
+            # （Qwen3 上限 15s，受 KV cache 预算约束，见 _direct_decode_limit）
             result = self._decode_stream(samples, lang_name)
             lang = getattr(result, "lang", "") or ""
             text = (result.text or "").strip()
@@ -852,7 +873,11 @@ class SherpaEngine:
         vad_cfg = sherpa_onnx.VadModelConfig(
             silero_vad=sherpa_onnx.SileroVadModelConfig(
                 model=str(MODEL_DIR / _VAD_ENTRY["dir"] / "silero_vad.onnx"),
-                threshold=0.5, min_silence_duration=0.4,
+                threshold=0.5,
+                # 时间戳档保持 0.4s 细分段（GUI/server 依赖段边界作时间戳）；
+                # 语音输入档抬到 2.0s——只在真长静音切块，配合 2.5s 自动停线，
+                # 句中思考停顿不再成为切块点
+                min_silence_duration=0.4 if want_timestamps else 2.0,
                 min_speech_duration=0.25, window_size=512,
                 # Qwen3 的 LLM 解码器有 KV cache 上限，块长留出输出预算
                 max_speech_duration=15.0 if self.engine == "qwen3" else 20.0),

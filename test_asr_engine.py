@@ -197,6 +197,16 @@ def test_language_rebuild_requires_factory():
     assert eng.language == ""
 
 
+# ---------- _direct_decode_limit：语音输入档免 VAD 直解的时长上限 ----------
+
+def test_direct_decode_limit_per_engine():
+    # Qwen3 受 KV cache 预算限制，上限与 VAD 块长一致（15s）；
+    # 其余 sherpa 引擎沿用 30s。直解避免块边界在句中强断句。
+    assert asr_engine._direct_decode_limit("qwen3") == 15.0
+    assert asr_engine._direct_decode_limit("sensevoice") == 30.0
+    assert asr_engine._direct_decode_limit("paraformer") == 30.0
+
+
 if __name__ == "__main__":
     _tests = [(n, f) for n, f in list(globals().items())
               if n.startswith("test_") and callable(f)]

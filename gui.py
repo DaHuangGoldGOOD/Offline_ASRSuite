@@ -96,6 +96,7 @@ class App:
         self.loaded_model_name = None
         self.worker = None
         self.stop_event = threading.Event()
+        self._dl_win = None  # 首次下载的进度窗口（Toplevel），仅 UI 线程触碰
         self.msg_q: queue.Queue = queue.Queue()
         self.files: list[dict] = []  # {path, status, elapsed, outputs, error}
 
@@ -593,31 +594,39 @@ class App:
         try:
             model_key = st["model"]
             if self.loaded_model_name != (engine, model_key) or self.model is None:
+                # 下载进度走独立进度窗口（download_progress 消息驱动），
+                # 状态栏保持一句"正在加载"即可，不再重复提示首次需下载
                 q.put(("status", f"正在加载 {asr_engine.engine_label(engine)} "
-                                 f"模型 {model_key}（首次使用需下载，请耐心等待）..."))
+                                 f"模型 {model_key}..."))
                 self.model = None
+                dl_name = f"{asr_engine.engine_label(engine)} {model_key}"
 
                 def download_progress(done_bytes: int, total_bytes: int):
-                    if total_bytes:
-                        q.put(("status", f"正在下载模型... "
-                                         f"{done_bytes / (1 << 20):.0f}MB / "
-                                         f"{total_bytes / (1 << 20):.0f}MB"))
-                    else:
-                        q.put(("status", f"正在下载模型... {done_bytes / (1 << 20):.0f}MB"))
+                    q.put(("download_progress", done_bytes, total_bytes, dl_name))
 
                 try:
                     if engine == "whisper":
                         device = "cuda" if asr_engine.whisper_cuda_available() else "cpu"
-                        self.model = asr_engine.load(engine, model_key, device=device)
+                        self.model = asr_engine.load(
+                            engine, model_key, device=device,
+                            progress_cb=download_progress,
+                            cancel_event=self.stop_event)
                     else:
                         # sherpa 系固定 CPU：实测其 CUDA EP 对这三个模型有
                         # 正确性/性能问题（见 README「GPU 加速」），不启用
                         device = "cpu"
-                        self.model = asr_engine.load(engine, model_key, device=device,
-                                                     progress_cb=download_progress)
+                        self.model = asr_engine.load(
+                            engine, model_key, device=device,
+                            progress_cb=download_progress,
+                            cancel_event=self.stop_event)
+                except asr_engine.DownloadCancelled:
+                    # 取消下载 = 连本次转写一起终止（未开始转写，无产物残留）
+                    q.put(("download_cancelled",))
+                    return
                 except Exception as e:
                     q.put(("model_fail", str(e)))
                     return
+                q.put(("download_end",))
                 self.loaded_model_name = (engine, model_key)
                 q.put(("status", f"{asr_engine.engine_label(engine)} 模型 {model_key} "
                                  "加载完成，开始转写..."))
@@ -660,7 +669,10 @@ class App:
                     else:
                         write_result = result
                     for fmt, ext in zip(st["formats"], exts):
-                        target = outdir / f"{base}{Path(path).suffix}"
+                        # 输出名用格式扩展名（base.txt/base.srt）——曾误拼源音频
+                        # 后缀（base.mp3），txt/srt 互覆、outputs 列表指向不存在的
+                        # 文件，且输出目录=源目录时会覆盖源音频（V1.0 起的老 bug）
+                        target = outdir / f"{base}.{ext}"
                         if fmt == "prxml":
                             pr_xml.write_premiere_xml(
                                 write_result, str(outdir / f"{base}.xml"), base,
@@ -721,6 +733,12 @@ class App:
                     self.progress.config(value=msg[1])
                 elif kind == "model_fail":
                     self._finish(f"模型加载失败: {msg[1]}")
+                elif kind == "download_progress":
+                    self._show_dl_progress(msg[1], msg[2], msg[3])
+                elif kind == "download_end":
+                    self._close_dl_dialog()
+                elif kind == "download_cancelled":
+                    self._finish("已取消下载，本次转写已终止。")
                 elif kind == "stopped":
                     self._finish(f"已停止（完成 {msg[1]} / 失败 {msg[2]}）。"
                                  "再次点击「开始转写」会跳过已完成的文件。")
@@ -732,9 +750,59 @@ class App:
             pass
         self.root.after(100, self._poll)
 
+    def _show_dl_progress(self, done: int, total: int, name: str):
+        """首次下载的进度窗口（worker 只投递消息，本方法仅 UI 线程执行）。"""
+        if self._dl_win is None or not self._dl_win.winfo_exists():
+            self._dl_win = tk.Toplevel(self.root)
+            self._dl_win.title("正在下载模型")
+            self._dl_win.transient(self.root)
+            self._dl_win.attributes("-topmost", True)
+            self._dl_win.resizable(False, False)
+            tk.Label(self._dl_win,
+                     text=f"首次使用 {name}，正在下载所需文件（模型/运行库）…").pack(
+                padx=16, pady=(14, 6))
+            self._dl_bar = ttk.Progressbar(self._dl_win, length=320)
+            self._dl_bar.pack(padx=16, pady=4)
+            self._dl_lbl = tk.Label(self._dl_win, text="")
+            self._dl_lbl.pack(padx=16, pady=(0, 6))
+            self._dl_btn = tk.Button(self._dl_win, text="取消下载",
+                                     command=self._cancel_dl)
+            self._dl_btn.pack(pady=(0, 12))
+            # 关窗 X 等价于取消：直接销毁窗口不会中止 worker，孤儿下载比
+            # 误取消更糟（用户会以为"停止不工作"）
+            self._dl_win.protocol("WM_DELETE_WINDOW", self._cancel_dl)
+        mb = f"{done / (1 << 20):.0f}MB"
+        if total:
+            if self._dl_bar.cget("mode") != "determinate":
+                self._dl_bar.stop()
+                self._dl_bar.config(mode="determinate")
+            self._dl_bar.config(maximum=total, value=done)
+            self._dl_lbl.config(text=f"{mb} / {total / (1 << 20):.0f}MB")
+        else:
+            if self._dl_bar.cget("mode") != "indeterminate":
+                self._dl_bar.config(mode="indeterminate")
+                self._dl_bar.start(50)
+            self._dl_lbl.config(text=f"已下载 {mb}")
+
+    def _cancel_dl(self):
+        """取消下载（按钮或关窗 X）：先给即时反馈再置位，当前网络分块结束后中止。"""
+        try:
+            self._dl_btn.config(state="disabled", text="正在取消…")
+            self._dl_lbl.config(text="正在取消（等待当前网络分块结束，通常几秒）…")
+        except Exception:
+            pass
+        self.stop_event.set()
+
+    def _close_dl_dialog(self):
+        if getattr(self, "_dl_win", None) is not None \
+                and self._dl_win.winfo_exists():
+            self._dl_win.destroy()
+        self._dl_win = None
+
     def _finish(self, text: str):
         self.lbl_status.config(text=text)
         self._set_running_ui(False)
+        self._close_dl_dialog()  # 加载失败/终止时进度窗口可能还开着
         self._refresh_model_labels()  # 若本次运行期间下载了新模型，刷新 ✓ 标记
         self.worker = None
 

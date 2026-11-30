@@ -54,6 +54,7 @@ setup.bat
 
 :: HTTP API 服务（可选）
 .venv\Scripts\python server.py
+:: 或双击 start_server.bat（自动用 venv 解释器，报错不闪退；勿直接双击 server.py）
 ```
 
 > 提示：双击 `.py` 文件是不会运行程序的（Python 脚本需要解释器），请用上面的命令，或按「打包成 EXE」章节做成双击即用的 exe。

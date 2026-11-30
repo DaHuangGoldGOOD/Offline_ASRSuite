@@ -31,6 +31,18 @@ _TKDND_DIR = PYI.parent.parent / "Lib" / "site-packages" / "tkinterdnd2" / "tkdn
 _TKDND_ARGS = (["--add-data", f"{_TKDND_DIR};tkinterdnd2/tkdnd"]
                if _TKDND_DIR.is_dir() else [])
 
+# abi3 稳定 ABI 扩展（tokenizers.pyd 无 cp3xx 标签）链接的是转发 DLL
+# python3.dll 而非 python310.dll——PyInstaller 不会自动收集它（常规扩展都带
+# cp3xx 标签直接链 python310.dll），lite 包运行库按需加载 tokenizers 时冻结
+# 进程缺它即报"DLL load failed while importing tokenizers: 找不到指定的模块"。
+# 2026-11-29 实证：pyi-bindepend 定位依赖 + 冻结探针复现/验证。
+_PY3DLL = subprocess.run(
+    [str(PYI), "-c",
+     "import sys, os; print(os.path.join(sys.base_prefix, 'python3.dll'))"],
+    capture_output=True, text=True).stdout.strip()
+_PY3DLL_ARGS = (["--add-binary", f"{_PY3DLL};."]
+                if _PY3DLL and Path(_PY3DLL).is_file() else [])
+
 # 全量构建的 whisper 推理栈收集项。⚠️ 三入口的 faster_whisper 导入都是延迟的
 # （轻量版按需下载运行库），PyInstaller 静态分析看不见它们——全量构建必须
 # 显式 collect，否则推理栈会从运行库里消失、Whisper 引擎在全量包里坏掉。
@@ -55,6 +67,7 @@ APPS = {
             "--hidden-import", "pr_xml", "--hidden-import", "sub_split",
             "--hidden-import", "writers", "--hidden-import", "asr_engine",
             *_TKDND_ARGS,
+            *_PY3DLL_ARGS,
         ],
     },
     "VoiceInput": {
@@ -69,6 +82,7 @@ APPS = {
             "--collect-all", "tkinterdnd2",
             "--hidden-import", "asr_engine", "--hidden-import", "writers",
             *_TKDND_ARGS,
+            *_PY3DLL_ARGS,
             "--add-data", "mic.png;.", "--add-data", "background.png;.",
         ],
     },

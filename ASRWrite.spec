@@ -3,7 +3,7 @@ from PyInstaller.utils.hooks import collect_data_files
 from PyInstaller.utils.hooks import collect_all
 
 datas = [('D:/Programs/Offline_ASRSuite/.venv/Lib/site-packages/tkinterdnd2/tkdnd', 'tkinterdnd2/tkdnd')]
-binaries = []
+binaries = [('C:/Users/GoldGOOD/AppData/Local/Programs/Python/Python310/python3.dll', '.')]
 hiddenimports = ['pr_xml', 'sub_split', 'writers', 'asr_engine']
 datas += collect_data_files('imageio_ffmpeg')
 tmp_ret = collect_all('tkinterdnd2')

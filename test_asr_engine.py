@@ -366,3 +366,95 @@ def test_compress_pauses_relative_threshold():
                             _tone(1.0)])
     out = voice_input.compress_pauses(audio)
     assert abs(len(out) / 16000 - 2.18) < 0.03
+
+
+# ---------- 下载取消（DownloadCancelled）与 is_downloaded 判定 ----------
+
+def test_download_file_cancelled_immediately():
+    # 取消事件预置位：不发起任何请求直接抛 DownloadCancelled，且不留 .part
+    import tempfile
+    import threading
+    import asr_engine
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        src = tmp / "src.bin"
+        src.write_bytes(b"x" * 1024)
+        ev = threading.Event()
+        ev.set()
+        dest = tmp / "dest.bin"
+        try:
+            asr_engine._download_file(src.as_uri(), dest, cancel_event=ev)
+            raise AssertionError("应抛出 DownloadCancelled")
+        except asr_engine.DownloadCancelled:
+            pass
+        assert not dest.exists()
+        assert not dest.with_suffix(dest.suffix + ".part").exists()
+
+
+def test_ensure_downloaded_cancelled_before_network():
+    # 取消事件预置位：ensure_downloaded 在触碰网络/创建下载目录前就中止
+    import tempfile
+    import threading
+    import asr_engine
+
+    orig = asr_engine.MODEL_DIR
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            asr_engine.MODEL_DIR = Path(tmp)
+            ev = threading.Event()
+            ev.set()
+            try:
+                asr_engine.ensure_downloaded("sensevoice", "2024-07-17",
+                                             cancel_event=ev)
+                raise AssertionError("应抛出 DownloadCancelled")
+            except asr_engine.DownloadCancelled:
+                pass
+            assert not (Path(tmp) / "sensevoice-2024-07-17").exists()
+    finally:
+        asr_engine.MODEL_DIR = orig
+
+
+def test_is_downloaded_whisper_requires_all_files():
+    # whisper 已下载 = faster-whisper-{key}/ 三必需文件齐备（与旧 .pt 无关）
+    import tempfile
+    import asr_engine
+
+    orig = asr_engine.MODEL_DIR
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            asr_engine.MODEL_DIR = Path(tmp)
+            d = Path(tmp) / "faster-whisper-tiny"
+            d.mkdir()
+            assert not asr_engine.is_downloaded("whisper", "tiny")
+            (d / "model.bin").write_bytes(b"x")
+            (d / "config.json").write_text("{}")
+            assert not asr_engine.is_downloaded("whisper", "tiny")  # 缺 tokenizer
+            (d / "tokenizer.json").write_text("{}")
+            assert asr_engine.is_downloaded("whisper", "tiny")
+    finally:
+        asr_engine.MODEL_DIR = orig
+
+
+def test_is_downloaded_sherpa_entry_files():
+    # sherpa 已下载 = 注册表 files 清单逐个 _file_ok（onnx 有体积门槛）
+    import tempfile
+    import asr_engine
+
+    orig = asr_engine.MODEL_DIR
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            asr_engine.MODEL_DIR = Path(tmp)
+            entry = asr_engine.ENGINES["sensevoice"]["models"]["2024-07-17"]
+            d = Path(tmp) / entry["dir"]
+            d.mkdir()
+            assert not asr_engine.is_downloaded("sensevoice", "2024-07-17")
+            for f in entry["files"]:
+                p = d / f
+                if f.endswith(".onnx"):
+                    p.write_bytes(b"\0" * (300 * 1024))
+                else:
+                    p.write_text("x")
+            assert asr_engine.is_downloaded("sensevoice", "2024-07-17")
+    finally:
+        asr_engine.MODEL_DIR = orig

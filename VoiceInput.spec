@@ -2,7 +2,7 @@
 from PyInstaller.utils.hooks import collect_all
 
 datas = [('D:/Programs/Offline_ASRSuite/.venv/Lib/site-packages/tkinterdnd2/tkdnd', 'tkinterdnd2/tkdnd'), ('mic.png', '.'), ('background.png', '.')]
-binaries = []
+binaries = [('C:/Users/GoldGOOD/AppData/Local/Programs/Python/Python310/python3.dll', '.')]
 hiddenimports = ['asr_engine', 'writers']
 tmp_ret = collect_all('pystray')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]

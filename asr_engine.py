@@ -280,7 +280,7 @@ def _runtime_ready() -> bool:
         and (d / "ctranslate2").is_dir()
 
 
-def ensure_whisper_runtime(progress_cb=None) -> None:
+def ensure_whisper_runtime(progress_cb=None, cancel_event=None) -> None:
     """确保 faster-whisper 推理栈可用（轻量版首次切 Whisper 引擎时调用）。
 
     全量构建/源码 venv 里推理栈本来就存在，直接返回；轻量构建依次尝试：
@@ -301,13 +301,20 @@ def ensure_whisper_runtime(progress_cb=None) -> None:
         return
 
     # 2) 远程下载
+    # 明确说在下载"运行库"而非模型——✓ 判定只看模型文件，运行库是另一回事；
+    # 两者混在"首次使用需下载"一句里曾让用户误以为已下载的模型没被识别
+    print(f"[asr_engine] Whisper 运行库缺失，开始下载 {WHISPER_RUNTIME_PACK_NAME}"
+          "（约46MB，仅首次）...")
+    _check_cancel(cancel_event)
     last_err: Exception | None = None
     for url in WHISPER_RUNTIME_URLS:
         try:
-            _download_file(url, local, progress_cb)
+            _download_file(url, local, progress_cb, cancel_event)
             _extract_runtime(local)
             _inject_runtime_path()
             return
+        except DownloadCancelled:
+            raise  # 取消不换源重试
         except Exception as e:
             last_err = e
             (MODEL_DIR / (WHISPER_RUNTIME_PACK_NAME + ".part")).unlink(missing_ok=True)
@@ -458,7 +465,7 @@ def _fw_model_dir(model_key: str) -> Path:
     return MODEL_DIR / f"faster-whisper-{model_key}"
 
 
-def _fw_ensure_model(model_key: str, progress_cb=None) -> None:
+def _fw_ensure_model(model_key: str, progress_cb=None, cancel_event=None) -> None:
     """下载 faster-whisper 模型（逐文件，required 缺一不可，optional 容忍 404）。"""
     d = _fw_model_dir(model_key)
     if _fw_is_downloaded(model_key):
@@ -466,15 +473,19 @@ def _fw_ensure_model(model_key: str, progress_cb=None) -> None:
     repo = f"faster-whisper-{model_key}"
     d.mkdir(parents=True, exist_ok=True)
     for fname in (*_FW_REQUIRED_FILES, *_FW_OPTIONAL_FILES):
+        _check_cancel(cancel_event)
         dest = d / fname
         if _file_ok(dest) or (fname in _FW_OPTIONAL_FILES and dest.exists()):
             continue
         last_err: Exception | None = None
         for base in _FW_SOURCES:
             try:
-                _download_file(base.format(repo=repo) + fname, dest, progress_cb)
+                _download_file(base.format(repo=repo) + fname, dest, progress_cb,
+                               cancel_event)
                 last_err = None
                 break
+            except DownloadCancelled:
+                raise  # 取消不换源重试
             except Exception as e:
                 last_err = e
                 dest.with_suffix(dest.suffix + ".part").unlink(missing_ok=True)
@@ -492,25 +503,42 @@ def _has_punct() -> bool:
     return (MODEL_DIR / _PUNCT_ENTRY["dir"] / "model.onnx").exists()
 
 
-def _fetch_range(url: str, start: int, end: int, out_path: Path) -> None:
+class DownloadCancelled(Exception):
+    """用户取消下载（GUI 进度框「取消下载」/ 停止按钮）。
+
+    下载链路在分块间隙检查 cancel_event（threading.Event），置位即抛出；
+    上层据此把"取消下载"与"加载失败"区分开（取消时连本次转写一起终止）。"""
+
+
+def _check_cancel(cancel_event) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise DownloadCancelled()
+
+
+def _fetch_range(url: str, start: int, end: int, out_path: Path,
+                 cancel_event=None) -> None:
     """下载 [start, end] 字节区间到独立分片文件（多连接并行用）。"""
+    _check_cancel(cancel_event)
     req = urllib.request.Request(
         url, headers={"User-Agent": "OfflineASRSuite/1.0", "Range": f"bytes={start}-{end}"})
     with urllib.request.urlopen(req, timeout=120) as r, \
             open(out_path, "wb") as f:
         while True:
+            _check_cancel(cancel_event)  # 1MB 分块间隙响应取消
             chunk = r.read(1 << 20)
             if not chunk:
                 break
             f.write(chunk)
 
 
-def _download_file(url: str, dest: Path, progress_cb=None) -> None:
+def _download_file(url: str, dest: Path, progress_cb=None, cancel_event=None) -> None:
     """下载到 .part 再原子改名；大文件（>64MB）自动 16 连接分块并行（GitHub
     Releases 对单连接限速明显，多连接可快一个数量级），失败回退单连接。
 
-    进度经 progress_cb(已下载字节, 总字节或0) 回报。
+    进度经 progress_cb(已下载字节, 总字节或0) 回报；cancel_event 置位时抛
+    DownloadCancelled（.part 清理后中止，不留残缺文件）。
     """
+    _check_cancel(cancel_event)
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_suffix(dest.suffix + ".part")
     headers = {"User-Agent": "OfflineASRSuite/1.0"}
@@ -524,9 +552,12 @@ def _download_file(url: str, dest: Path, progress_cb=None) -> None:
 
     if total > (64 << 20):
         try:
-            _download_parallel(url, part, total, progress_cb)
+            _download_parallel(url, part, total, progress_cb, cancel_event)
             part.replace(dest)
             return
+        except DownloadCancelled:
+            part.unlink(missing_ok=True)
+            raise  # 取消不能再回退单连接重试
         except Exception:  # 并行失败（不支持 Range/网络抖动）回退单连接
             part.unlink(missing_ok=True)
 
@@ -536,6 +567,7 @@ def _download_file(url: str, dest: Path, progress_cb=None) -> None:
             done = 0
             with open(part, "wb") as f:
                 while True:
+                    _check_cancel(cancel_event)
                     chunk = r.read(1 << 20)
                     if not chunk:
                         break
@@ -550,7 +582,7 @@ def _download_file(url: str, dest: Path, progress_cb=None) -> None:
 
 
 def _download_parallel(url: str, part: Path, total: int, progress_cb=None,
-                       n_conn: int = 16) -> None:
+                       cancel_event=None, n_conn: int = 16) -> None:
     """16 连接 Range 分块下载，各分片落盘后顺序拼接（先写分片目录再合并）。"""
     from concurrent.futures import ThreadPoolExecutor
     import tempfile
@@ -567,7 +599,7 @@ def _download_parallel(url: str, part: Path, total: int, progress_cb=None,
         def job(i: int) -> None:
             start = i * chunk
             end = min(start + chunk - 1, total - 1)
-            _fetch_range(url, start, end, tmp / f"p{i}")
+            _fetch_range(url, start, end, tmp / f"p{i}", cancel_event)
             with lock:
                 done_bytes[0] += end - start + 1
                 if progress_cb:
@@ -582,11 +614,13 @@ def _download_parallel(url: str, part: Path, total: int, progress_cb=None,
 
 
 def _download_from_source(source: dict, entry: dict, progress_cb=None,
-                          dest_dir: Path | None = None) -> None:
+                          dest_dir: Path | None = None,
+                          cancel_event=None) -> None:
     """按一种来源把 entry 需要的文件补齐；失败抛异常，由调用方换下一个来源。
 
     dest_dir 供测试注入目标目录；缺省解压到 MODEL_DIR/entry["dir"]。
     """
+    _check_cancel(cancel_event)
     d = dest_dir or (MODEL_DIR / entry["dir"])
     d.mkdir(parents=True, exist_ok=True)
     if "tarball" in source:
@@ -602,7 +636,9 @@ def _download_from_source(source: dict, entry: dict, progress_cb=None,
             if Path(source["tarball"]).is_file():
                 shutil.copyfile(source["tarball"], tar_path)
             else:
-                _download_file(source["tarball"], tar_path, progress_cb)
+                _check_cancel(cancel_event)
+                _download_file(source["tarball"], tar_path, progress_cb,
+                               cancel_event)
             with tarfile.open(tar_path, "r:bz2") as tf:
                 written = set()
                 # 按成员 basename 匹配，兼容打包目录层级差异；
@@ -643,13 +679,14 @@ def _download_from_source(source: dict, entry: dict, progress_cb=None,
                     raise RuntimeError(f"压缩包内缺少成员: {', '.join(sorted(missing))}")
     else:
         for fname in entry["files"]:
+            _check_cancel(cancel_event)
             dest = d / fname
             if _file_ok(dest):  # 断点续传式的逐文件补齐
                 continue
-            _download_file(source["base"] + fname, dest, progress_cb)
+            _download_file(source["base"] + fname, dest, progress_cb, cancel_event)
 
 
-def _ensure_package(entry: dict, progress_cb=None) -> None:
+def _ensure_package(entry: dict, progress_cb=None, cancel_event=None) -> None:
     d = MODEL_DIR / entry["dir"]
     if all(_file_ok(d / f) for f in entry["files"]):
         return
@@ -657,30 +694,35 @@ def _ensure_package(entry: dict, progress_cb=None) -> None:
     # 进度条本体只报字节数，看不出在下载哪个模型
     print(f"[asr_engine] 模型缺失，开始下载补齐: {entry['dir']} "
           f"（下载期间托盘会显示进度，完成后自动继续加载）")
+    _check_cancel(cancel_event)
     last_err: Exception | None = None
     for source in entry["sources"]:
         try:
-            _download_from_source(source, entry, progress_cb)
+            _download_from_source(source, entry, progress_cb,
+                                  cancel_event=cancel_event)
             return
+        except DownloadCancelled:
+            raise  # 取消不换源重试
         except Exception as e:  # 换下一个来源
             last_err = e
     raise RuntimeError(
         f"模型下载失败，请检查网络后重试（已尝试 {len(entry['sources'])} 个下载源）: {last_err}")
 
 
-def ensure_downloaded(engine: str, model_key: str, progress_cb=None) -> None:
+def ensure_downloaded(engine: str, model_key: str, progress_cb=None,
+                      cancel_event=None) -> None:
     """确保引擎所需模型齐备（首次使用自动下载）。sherpa 系引擎会顺带补齐 VAD 与标点模型。"""
     if engine == "whisper":
         if not whisper_backend_available():
-            ensure_whisper_runtime(progress_cb)  # 轻量版：按需下载推理栈
-        _fw_ensure_model(model_key, progress_cb)
+            ensure_whisper_runtime(progress_cb, cancel_event)  # 轻量版：按需下载推理栈
+        _fw_ensure_model(model_key, progress_cb, cancel_event)
         return
     entry = ENGINES[engine]["models"][model_key]
-    _ensure_package(entry, progress_cb)
-    _ensure_package(_VAD_ENTRY, progress_cb)
+    _ensure_package(entry, progress_cb, cancel_event)
+    _ensure_package(_VAD_ENTRY, progress_cb, cancel_event)
     # Paraformer 全系与无内嵌标点的 SenseVoice 变体都需要外挂标点模型
     if engine == "paraformer" or entry.get("punct"):
-        _ensure_package(_PUNCT_ENTRY, progress_cb)
+        _ensure_package(_PUNCT_ENTRY, progress_cb, cancel_event)
 
 
 class WhisperEngine:
@@ -977,8 +1019,12 @@ def _load_punctuator():
             num_threads=2)))
 
 
-def load(engine: str, model_key: str, device: str = "cpu", progress_cb=None):
+def load(engine: str, model_key: str, device: str = "cpu", progress_cb=None,
+         cancel_event=None):
     """加载引擎模型；sherpa 系模型缺失时先自动下载（进度经 progress_cb 回报）。
+
+    cancel_event（threading.Event）置位时下载中止并抛 DownloadCancelled，
+    GUI 进度框的「取消下载」经此实现"取消下载 = 连本次转写一起终止"。
 
     ⚠️ sherpa 系的 device="cuda" 是实验通道（apply_gpu_runtime.py 叠加官方
     CUDA 运行库后可用）：实测 ORT 1.28 的 CUDA EP 对这三个模型有正确性/性能
@@ -990,8 +1036,8 @@ def load(engine: str, model_key: str, device: str = "cpu", progress_cb=None):
         raise ValueError(f"未知引擎: {engine}")
     if engine == "whisper":
         if not whisper_backend_available():
-            ensure_whisper_runtime(progress_cb)  # 轻量版：按需下载推理栈
-        ensure_downloaded(engine, model_key, progress_cb)
+            ensure_whisper_runtime(progress_cb, cancel_event)  # 轻量版：按需下载推理栈
+        ensure_downloaded(engine, model_key, progress_cb, cancel_event)
         import ctranslate2
         import faster_whisper
 
@@ -1000,7 +1046,16 @@ def load(engine: str, model_key: str, device: str = "cpu", progress_cb=None):
             try:
                 _add_nvidia_dll_dirs()  # cuDNN/cuBLAS（pip nvidia wheel）
                 supported = ctranslate2.get_supported_compute_types("cuda")
-                # GPU 首选 int8_float16；cuDNN/cuBLAS 缺失时这里会抛错 → 回退
+                # ⚠️ 驱动层查询通过 ≠ GPU 真可用：cuBLAS/cuDNN 用户态 DLL 到
+                # 首次编码才加载，缺失会拖到转写时炸 RuntimeError（那时已无法
+                # 回退 CPU）。2026-11-29 AI 包实证：冻结包没有 .venv 的 nvidia
+                # wheels，load 报 cuda OK、转写报 cublas64_12.dll not found。
+                # 先试加载，缺了就地回退 CPU；打包版要 GPU 把 nvidia wheels 的
+                # cublas/cudnn bin DLL 复制进 _internal（见 CLAUDE.md）。
+                import ctypes
+                for _dll in ("cublas64_12.dll", "cublasLt64_12.dll",
+                             "cudnn64_9.dll"):
+                    ctypes.WinDLL(_dll)
                 compute_type = ("int8_float16"
                                 if "int8_float16" in supported else "float16")
                 provider = "cuda"
@@ -1020,7 +1075,7 @@ def load(engine: str, model_key: str, device: str = "cpu", progress_cb=None):
             provider = "cpu"
         return WhisperEngine(model, provider, compute_type)
 
-    ensure_downloaded(engine, model_key, progress_cb)
+    ensure_downloaded(engine, model_key, progress_cb, cancel_event)
     import sherpa_onnx
 
     entry = ENGINES[engine]["models"][model_key]

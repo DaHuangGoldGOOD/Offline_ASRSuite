@@ -1,257 +1,315 @@
-"""悬浮置顶小窗：麦克风按钮（用户绘制的 PNG 素材）+ 状态文字。
-
-- 置顶、无边框、不抢焦点（WS_EX_NOACTIVATE）：点击它时当前窗口保持前台，
-  识别结果才能粘贴到正确的输入框里；点击后若前台仍被系统抢走，会把焦点
-  还给之前的窗口。
-- 左键点圆形按钮 = 开始/停止录音；右侧文字区域可按住拖动（位置自动记住）。
-- 按钮素材: background.png（纯白圆形，按状态染色）+ mic.png（白色麦克风），
-  文件缺失时退回内置图形按钮。
-"""
+"""不激活目标窗口的口述悬浮窗。操作、实际设备和上次输入结果分别呈现。"""
 import ctypes
+import math
 import tkinter as tk
 from pathlib import Path
+from tkinter import font as tkfont
 
 from PIL import Image, ImageChops, ImageTk
 
 WS_EX_NOACTIVATE = 0x08000000
-WS_EX_TOOLWINDOW = 0x00000080  # 不出现在任务栏/Alt+Tab
+WS_EX_TOOLWINDOW = 0x00000080
 GWL_EXSTYLE = -20
-HWND_TOPMOST = -1  # 置顶带；作为 HWND 参数传 -1
-# SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE：只改 z 序，不动位置也不抢焦点
-SWP_TOPMOST_FLAGS = 0x0001 | 0x0002 | 0x0010
-
-BUTTON_SIZE = 40
-STATE_TEXT = {"loading": "加载模型...", "idle": "点击说话",
-              "rec": "录音中，点击停止", "busy": "识别中...", "paused": "已暂停"}
-STATE_COLOR = {"loading": "#5f6368", "idle": "#2ea043", "rec": "#da3633",
-               "busy": "#f0821e", "paused": "#5f6368", "rec_dim": "#7a1e1c"}
-
-
-def _hex_rgb(h: str) -> tuple:
-    return tuple(int(h[i:i + 2], 16) for i in (1, 3, 5))
+SWP_TOPMOST_FLAGS = 0x0001 | 0x0002 | 0x0010  # NOSIZE | NOMOVE | NOACTIVATE
+BG = "#1b292f"
+TEXT = "#f4fbfa"
+MUTED = "#c9d7de"
+WARN = "#ffd08c"
+GREEN = "#7be1c5"
+STATE_COLOR = {"loading": "#476373", "idle": "#1d866c", "rec": "#bd3d42",
+               "busy": "#3669a1", "paused": "#536673",
+               "model_error": "#9d550c", "mic_error": "#9d550c"}
 
 
-def _load_pngs() -> tuple:
-    root = Path(__file__).parent
-    bg = Image.open(root / "background.png").convert("RGBA").resize(
-        (BUTTON_SIZE, BUTTON_SIZE), Image.LANCZOS)
-    mic = Image.open(root / "mic.png").convert("RGBA")
-    w, h = mic.size
-    mic = mic.resize((round(w * 26 / h), 26), Image.LANCZOS)
-    return bg, mic
+def _fit(text, font, width):
+    if font.measure(text) <= width:
+        return text
+    end = min(72, len(text))
+    while end and font.measure(text[:end] + "…") > width:
+        end -= 1
+    return text[:end] + "…"
 
 
-def _tint(bg: Image.Image, color: tuple) -> Image.Image:
-    # 纯白底乘以目标色 = 目标色，透明边缘保持透明
-    solid = Image.new("RGBA", bg.size, color + (255,))
-    return ImageChops.multiply(bg, solid)
+def _clock(seconds):
+    m, s = divmod(int(seconds), 60)
+    return f"{m:02d}:{s:02d}"
 
 
 class FloatingBar:
-    def __init__(self, app):
+    def __init__(self, app, hidden=False):
         self.app = app
-        s = app.settings
         self.root = tk.Tk()
-        self.root.title("Whisper语音输入")
+        self.root.withdraw()
+        self.root.title("离线语音输入")
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
-        self.root.attributes("-alpha", 0.93)
-        self.root.configure(bg="#1e1f24")
+        self.root.configure(bg=BG)
+        scale = max(1, self.root.winfo_fpixels("1i") / 96)
+        self.px = lambda x: round(x * scale)
+        px = self.px
+        self.heading = tkfont.Font(root=self.root, family="Microsoft YaHei UI",
+                                   size=10, weight="bold")
+        self.small = tkfont.Font(root=self.root, family="Microsoft YaHei UI", size=9)
+        self.badge = tkfont.Font(root=self.root, family="Segoe UI", size=9, weight="bold")
+        self.button_size = px(42)
+        self.text_w = max(px(188), self.small.measure("上限停录 · 仅复制，请按 Ctrl+V"))
+        self.width = self.button_size + self.text_w + px(42)
+        self.height = max(self.button_size + px(18), self.heading.metrics("linespace")
+                          + self.small.metrics("linespace") + px(22))
+        self.screen_w = self.root.winfo_screenwidth()
+        self.screen_h = self.root.winfo_screenheight()
 
-        W, H = 186, 52
-        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
-        x = s.get("fx") if s.get("fx") is not None else sw - W - 40
-        y = s.get("fy") if s.get("fy") is not None else sh - H - 90
-        x = max(0, min(int(x), sw - W))
-        y = max(0, min(int(y), sh - H))
-        self.root.geometry(f"{W}x{H}+{x}+{y}")
+        def pos(key, fallback, limit):
+            try:
+                value = int(app.settings.get(key))
+            except (ValueError, TypeError, OverflowError):
+                value = fallback
+            return max(0, min(value, limit))
 
-        pad = tk.Frame(self.root, bg="#1e1f24")
-        pad.pack(fill="both", expand=True, padx=6, pady=6)
-        self.canvas = tk.Canvas(pad, width=BUTTON_SIZE, height=BUTTON_SIZE,
-                                bg="#1e1f24", highlightthickness=0, cursor="hand2",
-                                takefocus=0)
-        self.canvas.pack(side="left")
+        x = pos("fx", self.screen_w - self.width - px(40), self.screen_w - self.width)
+        y = pos("fy", self.screen_h - self.height - px(90), self.screen_h - self.height)
+        self.root.geometry(f"{self.width}x{self.height}+{x}+{y}")
+        self.canvas = tk.Canvas(self.root, width=self.button_size, height=self.button_size,
+                                bg=BG, highlightthickness=0, cursor="hand2", takefocus=0)
+        self.canvas.place(x=px(9), rely=0.5, anchor="w")
         self.canvas.bind("<Button-1>", self._on_click)
-        self.label = tk.Label(pad, text=STATE_TEXT["loading"], bg="#1e1f24",
-                              fg="#bdc1c6", font=("Microsoft YaHei UI", 9),
-                              anchor="w", takefocus=0)
-        self.label.pack(side="left", fill="both", expand=True, padx=(9, 0))
-        for w in (self.label, pad):
-            w.bind("<ButtonPress-1>", self._drag_start)
-            w.bind("<B1-Motion>", self._drag_move)
-            w.bind("<ButtonRelease-1>", self._drag_end)
-
-        self._state = "loading"
-        self._pulse_on = False
-        self._pulse_job = None
-        self._drag_dx = self._drag_dy = 0
-        self._focus_target = 0
-        self._last_fg = 0
-
         self._photos = {}
-        self._img_item = None
-        try:
-            self._make_photos()
-            self._img_item = self.canvas.create_image(
-                0, 0, anchor="nw", image=self._photos["loading"])
-        except FileNotFoundError:
-            self._has_imgs = False
-            self._draw_button(STATE_COLOR["loading"])  # 素材缺失时的内置图形
-        else:
-            self._has_imgs = True
-        # 顶层 TkTopLevel 包装窗口要等首次映射后才存在，且映射时 Tk 会重写
-        # 扩展样式——一次性设置会输给时序竞态，改为周期性自愈式补设（幂等）
+        self._make_photos()
+        self._img_item = self.canvas.create_image(0, 0, anchor="nw", image=self._photos["loading"])
+        left = px(19) + self.button_size
+        self.label = tk.Label(self.root, font=self.heading, anchor="w", bg=BG, fg=TEXT,
+                              padx=0, pady=0, bd=0)
+        self.label.place(x=left, rely=0.32, anchor="w")
+        self.device_label = tk.Label(self.root, font=self.badge, bg=BG, fg=GREEN, bd=0,
+                                     padx=0, pady=0)
+        self.device_label.place(x=left + self.text_w, rely=0.32, anchor="e")
+        self.detail = tk.Label(self.root, font=self.small, anchor="w", bg=BG, fg=MUTED,
+                               padx=0, pady=0, bd=0)
+        self.detail.place(x=left, rely=0.70, anchor="w", width=self.text_w)
+        self.tools = tk.Label(self.root, text="⋮", font=("Segoe UI", 14, "bold"),
+                              cursor="hand2", fg=MUTED, bg=BG, bd=0, padx=0)
+        self.tools.place(relx=1, x=-px(2), rely=0.5, anchor="e", width=px(20))
+        self.tools.bind("<Button-1>", self._settings)
+        self.tools.bind("<Enter>", lambda e: self.tools.configure(fg=GREEN))
+        self.tools.bind("<Leave>", lambda e: self.tools.configure(fg=MUTED))
+        self.root.bind("<Button-3>", self._settings)
+        self.meter = tk.Canvas(self.root, height=px(4), width=self.text_w,
+                               bg=BG, bd=0, highlightthickness=0)
+        self.meter.place(x=left, rely=1, y=-px(3), anchor="sw")
+        self.bars = [self.meter.create_rectangle(i*self.text_w/20, 0,
+                     (i+1)*self.text_w/20-px(2), px(4), fill=BG, outline="") for i in range(20)]
+        self._last_level = None
+        self._drag_offset = None
+        self._state = "loading"
+        self._last_display = None
         self.hwnd = 0
-        self.root.after(50, self._ensure_noactivate)
-        self._sample_fg()
-
-    # ---------- 按钮渲染 ----------
+        self._sample_job = None
+        self._last_fg = 0
+        self._focus_target = 0
+        self._status = ""
+        self.root.bind("<ButtonPress-1>", self._drag_start)
+        self.root.bind("<B1-Motion>", self._drag_move)
+        self.root.bind("<ButtonRelease-1>", self._drag_end)
+        self.set_state("loading")
+        self.label.configure(text="正在启动")
+        self.detail.configure(text="准备识别模型与麦克风")
+        if not hidden:
+            self.root.update_idletasks()
+            self._ensure_noactivate()
+            self.root.deiconify()
+            self._sample_fg()
 
     def _make_photos(self):
-        bg, mic = _load_pngs()
-        mx = (BUTTON_SIZE - mic.width) // 2
-        my = (BUTTON_SIZE - mic.height) // 2
-        for key, color in STATE_COLOR.items():
-            frame = Image.new("RGBA", (BUTTON_SIZE, BUTTON_SIZE), (0, 0, 0, 0))
-            frame.alpha_composite(_tint(bg, _hex_rgb(color)))
-            frame.alpha_composite(mic, (mx, my))
-            # master 必须绑定本窗口的解释器，多解释器场景下默认 root 会串
-            self._photos[key] = ImageTk.PhotoImage(frame, master=self.canvas)
+        size = self.button_size
+        root = Path(__file__).parent
+        try:
+            with Image.open(root / "background.png") as source:
+                bg = source.convert("RGBA").resize((size, size), Image.LANCZOS)
+            with Image.open(root / "mic.png") as source:
+                h = self.px(26)
+                mic = source.convert("RGBA").resize((round(source.width*h/source.height), h),
+                                                     Image.LANCZOS)
+        except OSError:
+            from PIL import ImageDraw
+            bg = Image.new("RGBA", (size, size))
+            ImageDraw.Draw(bg).ellipse((0, 0, size-1, size-1), fill="white")
+            mic = Image.new("RGBA", (size, size))
+            pen = ImageDraw.Draw(mic)
+            pen.rounded_rectangle((size*.39, size*.2, size*.61, size*.6), radius=size*.1,
+                                  fill="white")
+            pen.arc((size*.30, size*.35, size*.7, size*.7), 0, 180, fill="white",
+                    width=self.px(2))
+            pen.line((size*.5, size*.7, size*.5, size*.8), fill="white", width=self.px(2))
+        for state, color in STATE_COLOR.items():
+            frame = ImageChops.multiply(bg, Image.new("RGBA", bg.size, color))
+            if state == "rec":
+                from PIL import ImageDraw
+                ImageDraw.Draw(frame).rounded_rectangle(
+                    (size*.32, size*.32, size*.68, size*.68), self.px(2), fill="white")
+            else:
+                frame.alpha_composite(mic, ((size-mic.width)//2, (size-mic.height)//2))
+            self._photos[state] = ImageTk.PhotoImage(frame, master=self.canvas)
 
-    def _set_button(self, key: str):
-        if self._has_imgs:
-            self.canvas.itemconfig(self._img_item, image=self._photos[key])
-        else:
-            self._draw_button(STATE_COLOR.get(key, STATE_COLOR["idle"]))
-
-    def _draw_button(self, color: str):
-        """素材缺失时的兜底：内置图形按钮。"""
-        c = self.canvas
-        c.delete("all")
-        c.create_oval(2, 2, 38, 38, fill=color, outline="")
-        c.create_rectangle(15, 8, 25, 22, fill="white", outline="")
-        c.create_arc(11, 15, 29, 29, start=0, extent=180, style="arc",
-                     outline="white", width=2)
-        c.create_line(20, 29, 20, 33, fill="white", width=2)
-        c.create_line(14, 33, 26, 33, fill="white", width=2)
-
-    def set_state(self, state: str):
+    def set_state(self, state):
         self._state = state
-        if self._pulse_job is not None:
-            self.root.after_cancel(self._pulse_job)
-            self._pulse_job = None
+        self.canvas.itemconfigure(self._img_item, image=self._photos.get(state, self._photos["idle"]))
+
+    def set_status(self, text):
+        self._status = text
+
+    def _lines(self, now):
+        app, state = self.app, self._state
         if state == "rec":
-            self._pulse()
-        else:
-            self._set_button(state)
-        self.label.config(text=STATE_TEXT.get(state, state))
+            elapsed = max(0, now - app.record_start, app.samples / 16000)
+            remaining = app.settings["max_seconds"] - elapsed
+            title = "录音中  " + _clock(elapsed)
+            if remaining <= 5:
+                return title, f"{max(1, math.ceil(remaining))} 秒后到达上限，停录并识别", WARN
+            quiet = max(0, now - app.last_voice_time)
+            silence = app.settings["silence"]
+            if quiet >= 0.35:
+                verb = "停录" if app.speech_started else "取消"
+                return title, f"持续静音 {max(0, silence-quiet):.1f} 秒后{verb}", WARN
+            return title, f"点击停止 · 静音 {silence:g} 秒停录", MUTED
+        if state == "busy":
+            detail = {"limit": "已到上限", "disconnect": "麦克风断开"}.get(app.stop_reason, "已停录")
+            return "正在识别", f"{detail} · 已等待 {now-app.stopped_at:.1f} 秒", MUTED
+        if state == "paused":
+            return "已暂停", "已释放麦克风 · 点击恢复", MUTED
+        if state == "loading":
+            return "加载模型", self._status or "请稍候", MUTED
+        if state == "model_error":
+            if app._missing:
+                return "模型组件缺失", "点击检查并下载", WARN
+            return "模型加载失败", "点击重试加载", WARN
+        if state == "mic_error":
+            return "麦克风不可用", "点击重新连接", WARN
+        title = "点击说话"
+        if app._hotkey_registered:
+            title += " · " + app.settings["hotkey"].upper()
+        outcome = app.last_result
+        if outcome:
+            if outcome.status == "copied":
+                partial = "已发送" in outcome.reason
+                if partial:
+                    return title, "部分键入 · 已复制全文", WARN
+                if app.stop_reason == "limit":
+                    return title, "上限停录 · 仅复制，请按 Ctrl+V", WARN
+                if "切换" in outcome.reason:
+                    return title, "窗口已切换 · 仅复制，请按 Ctrl+V", WARN
+                return title, "仅复制到剪贴板 · 请按 Ctrl+V", WARN
+            if outcome.status == "failed":
+                return title, "输入失败 · 设置中重试复制", WARN
+        if app.last_result_text and app.last_result_text == app.last_error:
+            return title, "识别中断 · 设置中查看原因", WARN
+        if app.last_result_text and now - app.last_result_time < 7:
+            return title, app.last_result_text, GREEN if outcome else WARN
+        if app.hotkey_error:
+            return title, "快捷键不可用 · 设置中重试", WARN
+        if app.device_info.get("reason"):
+            return title, "显卡加速未生效 · 设置中查看", WARN
+        return title, f"静音 {app.settings['silence']:g} 秒停录 · 右键设置", MUTED
 
-    def _pulse(self):
-        self._pulse_on = not self._pulse_on
-        self._set_button("rec" if self._pulse_on else "rec_dim")
-        self._pulse_job = self.root.after(450, self._pulse)
+    def refresh(self, now):
+        state = self.app.state()
+        if self._state != state:
+            self.set_state(state)
+        title, hint, color = self._lines(now)
+        info = self.app.device_info
+        device = info.get("actual") or self.app.device
+        badge = {"cuda": "GPU" if info.get("stage") == "verified" else "GPU 待验",
+                 "cpu": "CPU"}.get(device, "")
+        warn = bool(info.get("reason"))
+        if warn:
+            badge = "CPU 回退"
+        display = (title, hint, color, badge, warn)
+        if self._last_display != display:
+            self._last_display = display
+            self.device_label.configure(text=badge, fg=WARN if warn else GREEN)
+            room = self.text_w - self.badge.measure(badge) - self.px(4)
+            self.label.configure(text=_fit(title, self.heading, room))
+            self.detail.configure(text=_fit(hint, self.small, self.text_w), fg=color)
+        level = -1
+        if state == "rec":
+            db = 20 * math.log10(max(1e-5, self.app.level))
+            level = min(20, max(0, round((db + 60)/3)))
+        if level != self._last_level:
+            self._last_level = level
+            for i, bar in enumerate(self.bars):
+                ink = (GREEN if i < 17 else WARN) if i < level else "#384e54"
+                self.meter.itemconfigure(bar, fill=BG if level < 0 else ink)
 
-    def set_status(self, text: str):
-        self.label.config(text=text)
+    def _settings(self, event):
+        self.app._show_settings()
+        return "break"
 
-    # ---------- 焦点保护 ----------
-
-    def _on_click(self, _event=None):
+    def _on_click(self, event):
         u = ctypes.windll.user32
         fg = u.GetForegroundWindow()
-        # 点击瞬间可能正处于前台切换中间态（fg=0 或是自己），用最近采样兜底
-        if fg and fg != self.hwnd and fg != self.root.winfo_id():
-            self._focus_target = fg
-        else:
-            self._focus_target = self._last_fg
-        self.app.toggle_record()
-        self.root.after(120, self._restore_focus)
+        self._focus_target = fg if fg and fg not in (self.hwnd, self.root.winfo_id()) else self._last_fg
+        self.app.primary_action()
+        self.after(120, self._restore_focus)
+        return "break"
 
     def _restore_focus(self):
-        """NOACTIVATE 正常时前台不变（此调用为空转）；若系统仍抢了焦点，
-        说明用户之前正在打字的窗口被切走，把它还回去。"""
-        target = self._focus_target
-        self._focus_target = 0
-        if not target:
-            return
+        target, self._focus_target = self._focus_target, 0
         u = ctypes.windll.user32
-        fg = u.GetForegroundWindow()
-        if fg == self.hwnd or fg == self.root.winfo_id():
-            u.SetForegroundWindow(target)
-
-    # ---------- 不抢焦点 ----------
+        if target and u.GetForegroundWindow() in (self.hwnd, self.root.winfo_id()):
+            u.SetForegroundWindow(ctypes.c_void_p(target))
 
     def _sample_fg(self):
-        """每 0.5s：补齐 NOACTIVATE 样式与置顶（自愈）+ 记录最近的前台窗口，
-        作为点击后还原焦点的目标。"""
         try:
             self._ensure_noactivate()
-            self._ensure_topmost()
-            fg = ctypes.windll.user32.GetForegroundWindow()
-            if fg and fg != self.hwnd and fg != self.root.winfo_id():
+            u = ctypes.windll.user32
+            u.SetWindowPos(ctypes.c_void_p(self.hwnd), ctypes.c_void_p(-1),
+                           0, 0, 0, 0, SWP_TOPMOST_FLAGS)
+            fg = u.GetForegroundWindow()
+            if fg and fg not in (self.hwnd, self.root.winfo_id()):
                 self._last_fg = fg
-        except Exception:
+        except OSError:
             pass
-        self.root.after(500, self._sample_fg)
+        self._sample_job = self.after(750, self._sample_fg)
 
     def _ensure_noactivate(self):
-        """确保当前顶层窗口带 NOACTIVATE；幂等，窗口重建后也能自动补上。"""
         u = ctypes.windll.user32
-        u.GetAncestor.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        u.GetForegroundWindow.restype = ctypes.c_void_p
         u.GetAncestor.restype = ctypes.c_void_p
-        u.GetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int]
         u.GetWindowLongPtrW.restype = ctypes.c_void_p
-        u.SetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
-        u.SetWindowLongPtrW.restype = ctypes.c_void_p
-        raw_id = self.root.winfo_id()
-        # winfo_id 是 TkChild；真正的顶层窗口要沿祖先链找（GetParent 对
-        # Tk 的窗口层级会返回 0）
-        GA_ROOT = 2
-        hwnd = u.GetAncestor(raw_id, GA_ROOT) or raw_id
+        raw = self.root.winfo_id()
+        self.hwnd = u.GetAncestor(ctypes.c_void_p(raw), 2) or raw
+        hwnd = ctypes.c_void_p(self.hwnd)
         style = u.GetWindowLongPtrW(hwnd, GWL_EXSTYLE) or 0
-        if not (style & WS_EX_NOACTIVATE):
-            u.SetWindowLongPtrW(hwnd, GWL_EXSTYLE,
-                                style | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
-        self.hwnd = hwnd
+        flags = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
+        if style & flags != flags:
+            u.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ctypes.c_void_p(style | flags))
 
-    def _ensure_topmost(self):
-        """置顶会被系统降级（其他 topmost 窗口后来居上、UAC 提升边界、窗口
-        重建等），与 NOACTIVATE 一样周期性补设；SWP_NOACTIVATE 保证不抢焦点。"""
-        u = ctypes.windll.user32
-        u.SetWindowPos.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
-                                   ctypes.c_int, ctypes.c_int,
-                                   ctypes.c_int, ctypes.c_int, ctypes.c_uint]
-        u.SetWindowPos.restype = ctypes.c_bool
-        u.SetWindowPos(self.hwnd, ctypes.c_void_p(HWND_TOPMOST & 0xFFFFFFFFFFFFFFFF),
-                       0, 0, 0, 0, SWP_TOPMOST_FLAGS)
+    def _drag_start(self, event):
+        self._drag_offset = (event.x_root, event.y_root, self.root.winfo_x(), self.root.winfo_y())
 
-    # ---------- 拖动 ----------
-
-    def _drag_start(self, e):
-        self._drag_dx, self._drag_dy = e.x, e.y
-
-    def _drag_move(self, e):
-        x = self.root.winfo_x() + e.x - self._drag_dx
-        y = self.root.winfo_y() + e.y - self._drag_dy
+    def _drag_move(self, event):
+        if not self._drag_offset:
+            return
+        start_x, start_y, old_x, old_y = self._drag_offset
+        x = min(old_x + event.x_root-start_x, self.screen_w-self.width)
+        y = min(old_y + event.y_root-start_y, self.screen_h-self.height)
         self.root.geometry(f"+{max(0, x)}+{max(0, y)}")
 
-    def _drag_end(self, e):
-        from voice_input import save_settings
-        self.app.settings["fx"] = self.root.winfo_x()
-        self.app.settings["fy"] = self.root.winfo_y()
-        save_settings(self.app.settings)
-
-    # ---------- 生命周期 ----------
+    def _drag_end(self, event):
+        if self._drag_offset and self._drag_offset[2:] != (self.root.winfo_x(), self.root.winfo_y()):
+            self.app.save_position(self.root.winfo_x(), self.root.winfo_y())
+        self._drag_offset = None
 
     def after(self, ms, fn):
-        self.root.after(ms, fn)
+        return self.root.after(ms, fn)
 
     def run(self):
         self.root.mainloop()
 
     def quit(self):
         try:
+            # 该解释器仅由输入端使用，清除轮询和未触发的焦点还原任务。
+            for job in self.root.tk.call("after", "info"):
+                self.root.after_cancel(job)
             self.root.quit()
             self.root.destroy()
         except tk.TclError:

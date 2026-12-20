@@ -12,11 +12,13 @@
   --with-runtime  连 _internal 运行库一起覆盖（升级了 pip 依赖、
                   新增了第三方库，或想完整重建发布目录时使用）
   --clean         清空 PyInstaller 缓存完整重建
+  --whisper-cuda  为本机 Whisper 另备 cuBLAS，不改动 sherpa 和 _internal
 
 提示: PyInstaller 不在 requirements.txt 里（打包是可选步骤），
 首次打包前执行 .venv\\Scripts\\pip install pyinstaller 即可。
 """
 import argparse
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -66,6 +68,7 @@ APPS = {
             "--collect-data", "imageio_ffmpeg",
             "--hidden-import", "pr_xml", "--hidden-import", "sub_split",
             "--hidden-import", "writers", "--hidden-import", "asr_engine",
+            "--hidden-import", "diarize",
             *_TKDND_ARGS,
             *_PY3DLL_ARGS,
         ],
@@ -80,7 +83,14 @@ APPS = {
             # 发布目录两个 exe 共用 _internal（部署时后者覆盖前者），
             # 因此 VoiceInput 也要收 tkinterdnd2，保证运行库是全量超集
             "--collect-all", "tkinterdnd2",
+            # ⚠️ 同理：ASRWrite 顶层的共享模块也要收进 VoiceInput 的 PYZ，
+            # 否则 VoiceInput 最后部署时 _internal 缺它们，ASRWrite.exe
+            # 冻结启动即 ModuleNotFoundError（voice_input 自身不消费，
+            # 纯为共用运行库兜底；2026-12-09 实证 ASRWrite 构建覆盖后
+            # VoiceInput 缺 pystray / VoiceInput 覆盖后 ASRWrite 缺 pr_xml）
             "--hidden-import", "asr_engine", "--hidden-import", "writers",
+            "--hidden-import", "pr_xml", "--hidden-import", "sub_split",
+            "--hidden-import", "diarize",
             *_TKDND_ARGS,
             *_PY3DLL_ARGS,
             "--add-data", "mic.png;.", "--add-data", "background.png;.",
@@ -117,13 +127,20 @@ def _app_args(name: str, lite: bool) -> list:
 def build(name: str, clean: bool, lite: bool):
     cfg = APPS[name]
     cmd = [str(PYI), "-m", "PyInstaller", "--noconfirm", "--onedir",
-           "--windowed", "--name", name, "--icon", f"{name}.ico"]
+           "--windowed", "--name", name, "--icon", f"{name}.ico",
+           "--version-file", "windows_version.txt"]
     if clean:
         cmd.append("--clean")
     cmd += _app_args(name, lite) + [cfg["entry"]]
     tag = "（轻量版：不含 torch/whisper，首次使用时下载）" if lite else ""
     print(f"[{name}] 开始打包{tag}" + ("（完整重建）" if clean else "（复用缓存）") + " ...")
-    subprocess.run(cmd, check=True, cwd=str(ROOT))
+    env = os.environ.copy()
+    # 本地 Python 的 Tcl 目录可能不可读。只对构建子进程使用已准备的同版本资源。
+    tcl = ROOT / "build" / "pyi-tcl"
+    if (tcl / "tcl8.6/init.tcl").is_file() and (tcl / "tk8.6/tk.tcl").is_file():
+        env.setdefault("TCL_LIBRARY", str(tcl / "tcl8.6"))
+        env.setdefault("TK_LIBRARY", str(tcl / "tk8.6"))
+    subprocess.run(cmd, check=True, cwd=str(ROOT), env=env)
 
 
 def deploy(name: str, with_runtime: bool):
@@ -143,6 +160,19 @@ def deploy(name: str, with_runtime: bool):
         print(f"[{name}] exe 已更新（运行库未动）")
     shutil.rmtree(src)  # 清掉临时输出文件夹
     print(f"[{name}] 完成：dist\\WhisperSuite\\{name}.exe")
+
+
+def stage_whisper_cuda():
+    """本机 CTranslate2 已带 cuDNN，另补同一 CUDA 12 版本的两个 cuBLAS 文件。"""
+    src = ROOT / ".venv" / "Lib" / "site-packages" / "nvidia" / "cublas" / "bin"
+    files = [src / name for name in ("cublas64_12.dll", "cublasLt64_12.dll")]
+    if not all(f.is_file() for f in files):
+        raise SystemExit(f"cuBLAS 12 文件不全，请检查 {src}")
+    dest = SUITE / "whisper-cuda"
+    dest.mkdir(parents=True, exist_ok=True)
+    for f in files:
+        shutil.copy2(f, dest / f.name)
+    print(f"Whisper GPU 本机依赖已就绪：{dest}")
 
 
 def _warn_upload_unsafe():
@@ -172,6 +202,8 @@ def main():
                         help="连 _internal 运行库一起覆盖（依赖有变化时用）")
     parser.add_argument("--clean", action="store_true",
                         help="清空 PyInstaller 缓存完整重建")
+    parser.add_argument("--whisper-cuda", action="store_true",
+                        help="本机 Whisper GPU 增补包（约 735 MiB）")
     parser.add_argument("--lite", action="store_true",
                         help="轻量版：不打包 torch/whisper/numba（体积减半），"
                              "用户首次切 Whisper 引擎时按需下载运行库")
@@ -182,11 +214,18 @@ def main():
     if not PYI.is_file():
         raise SystemExit("未找到 .venv，请先运行 setup.bat")
     names = args.apps or list(APPS)
+    names = list(dict.fromkeys(names))
     for name in names:
         build(name, args.clean, args.lite)
+    # 不能让第二个目标的构建错误在中转目录留下新旧混合的 EXE。
+    for name in names:
         deploy(name, args.with_runtime)
+    if args.whisper_cuda:
+        stage_whisper_cuda()
     _warn_upload_unsafe()
-    print("完成。dist\\WhisperSuite 即为最终发布目录。")
+    print("打包完成：dist\\WhisperSuite。其他目录的日用包尚未更新。")
+    if (ROOT / "AGENTS.md").exists():
+        print("本机维护请按 CLAUDE.md 第 0.2 节同步本次产物，并核对日用包。")
 
 
 if __name__ == "__main__":

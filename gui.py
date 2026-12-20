@@ -1,13 +1,16 @@
 """离线语音批量转写 GUI 工具。
 
-启动: start_gui.bat（无控制台窗口）或 .venv\\Scripts\\python.exe gui.py
+启动: ASRWrite.exe 或 .venv\\Scripts\\python.exe gui.py
 功能: 添加音频/视频文件或整个文件夹 -> 选择引擎/模型/语言/输出格式/输出目录 -> 批量转写，
 每个文件的结果（txt/srt/vtt/tsv/json）写入输出目录，列表中实时显示状态与耗时。
-支持引擎见 asr_engine.ENGINES：Whisper / SenseVoice / Paraformer，输出结构统一由
+支持引擎见 asr_engine.ENGINES：Whisper / SenseVoice / Paraformer / Qwen3-ASR，输出结构统一由
 适配层转换为 whisper 风格，字幕断句与 PR XML 导出对所有引擎生效。
 """
 import json
 import os
+
+# 只限制本进程 NumPy 音频预处理的 OpenBLAS 线程。各推理后端另行设定，保留用户覆盖。
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 import queue
 import subprocess
 import sys
@@ -45,9 +48,9 @@ except Exception:
 os.environ["PATH"] = str(ROOT / "ffmpeg" / "bin") + os.pathsep + os.environ.get("PATH", "")
 
 import asr_engine  # 本地模块：ASR 引擎适配层（模型下载/加载/统一转写接口）
-import pr_xml  # 本地模块：生成 Premiere 轨道字幕 XML
-import sub_split  # 本地模块：字幕断句
-import writers  # 本地模块：转写结果写出（复刻 whisper 格式，lite 构建零 whisper 依赖）
+import diarize  # 本地模块：说话人分离（转写后处理，引擎无关）
+import batch_worker
+import batch_widgets as ui
 
 SETTINGS_FILE = ROOT / "gui_settings.json"
 
@@ -58,6 +61,10 @@ PR_FONTS = {"微软雅黑": "Microsoft YaHei", "黑体": "SimHei", "宋体": "Si
 # 语言列表按引擎不同，见 asr_engine.ENGINES[engine]["languages"]（切换引擎时联动刷新）
 FORMATS = [("txt", "txt 纯文本"), ("srt", "srt 字幕"), ("vtt", "vtt 字幕"),
            ("tsv", "tsv 表格"), ("json", "json"), ("prxml", "PR XML (Premiere轨道)")]
+# 说话人分离的人数选项（下拉显示文案 → 人数；0 = 自动聚类）
+SPEAKER_CHOICES = [("自动", 0), ("2 人", 2), ("3 人", 3), ("4 人", 4),
+                   ("5 人", 5), ("6 人", 6)]
+_SPEAKER_COUNTS = dict(SPEAKER_CHOICES)
 MEDIA_EXTS = {
     ".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wma", ".aiff",
     ".mp4", ".mkv", ".avi", ".mov", ".webm", ".flv", ".ts", ".wmv",
@@ -70,226 +77,266 @@ ST_FAILED = "失败"
 ST_SKIPPED = "已跳过"
 
 
+ST_CANCELLED = "已取消"
+
+
+def defaults():
+    return dict(engine="sensevoice", model="", language="", task="transcribe",
+                formats=["txt", "srt"], outdir=str(ROOT / "outputs"), prompt="",
+                prfps=25, prfont="Microsoft YaHei", prfontsize=72, prstroke=5,
+                prwidth=1920, prheight=1080, sub_max=16, diarize=False,
+                diarize_speakers=0, device="cuda", strict_gpu=False)
+
+
 def load_settings() -> dict:
-    defaults = {
-        # 默认引擎与发布包内置模型一致（SenseVoice）：开箱即用、离线可用；
-        # model 留空 = 取该引擎的默认档（见 _build_ui / asr_engine.default_model）
-        "engine": "sensevoice", "model": "", "language": "", "task": "transcribe",
-        "formats": ["txt", "srt"], "outdir": str(ROOT / "outputs"), "prompt": "",
-        "prfps": 25, "prfont": "Microsoft YaHei", "prfontsize": 72,
-        "prstroke": 5, "prwidth": 1920, "prheight": 1080, "sub_max": 16,
-    }
+    cfg = defaults()
     try:
-        defaults.update(json.loads(SETTINGS_FILE.read_text(encoding="utf-8")))
-    except Exception:
+        saved = json.loads(SETTINGS_FILE.read_text(encoding="utf-8-sig"))
+        if isinstance(saved, dict):
+            # 保留未知字段，坏字段独立回退，避免一个损坏的布尔值阻断整个程序。
+            for key, value in saved.items():
+                if key not in cfg or type(value) is type(cfg[key]):
+                    cfg[key] = value
+            cfg["formats"] = [k for k, _ in FORMATS if k in cfg["formats"]] or ["txt"]
+            if cfg["task"] not in ("transcribe", "translate"):
+                cfg["task"] = "transcribe"
+    except (OSError, ValueError):
         pass
-    return defaults
+    return cfg
+
+
+def _clock(seconds):
+    minutes, seconds = divmod(max(0, int(seconds)), 60)
+    hours, minutes = divmod(minutes, 60)
+    return (f"{hours}:" if hours else "") + f"{minutes:02}:{seconds:02}"
+
+
+def _preference(st):
+    if st["engine"] != "whisper":
+        return "CPU · 引擎默认"
+    if st.get("device") == "cpu":
+        return "CPU · 按设置"
+    return "仅用 GPU" if st.get("strict_gpu") else "优先 GPU"
+
+
+def _device_text(info, st):
+    if not info:
+        return _preference(st) + " · 尚未验证"
+    if info["actual"] == "cuda":
+        device = "GPU"
+    elif info.get("reason_code") or info.get("reason"):
+        if st.get("strict_gpu") and st.get("device") == "cuda":
+            return "GPU 不可用 · 本批暂停"
+        device = "CPU · 显卡回退"
+    else:
+        device = "CPU · " + ("按设置" if st["engine"] == "whisper" else "引擎默认")
+    return device + (" · 推理已验证" if info.get("stage") == "verified" else " · 等待首次推理")
+
+
+def _summary(st):
+    who = (f"{st['diarize_speakers']} 人" if st["diarize_speakers"] else "自动区分说话人")
+    action = "英译" if st["task"] == "translate" else "原文"
+    formats = " + ".join(x.upper() for x in st["formats"]) or "未选格式"
+    return "  ·  ".join((action, who if st["diarize"] else "不分说话人", formats))
+
+
+def _record(st):
+    if not st:
+        return "尚未开始"
+    language = st["language"] or "自动"
+    prompt = st["prompt"] or "无"
+    lines = [f'{asr_engine.engine_label(st["engine"])}  {st["model"]} · {language} · {_preference(st)}',
+             _summary(st), f"提示词 / 热词  {prompt}", f'输出目录  {st["outdir"]}']
+    if st.get("clip_seconds"):
+        lines.append(f'只转写开头 {st["clip_seconds"]} 秒')
+    if any(fmt in st["formats"] for fmt in ("srt", "vtt", "prxml")):
+        lines.append(f'字幕上限  {st["sub_max"]} 字')
+    if "prxml" in st["formats"]:
+        lines.append(f'PR  {st["prwidth"]} × {st["prheight"]} · {st["prfps"]} fps · '
+                     f'{st["prfont"]} {st["prfontsize"]} · 描边 {st["prstroke"]}')
+    return "\n".join(lines)
+
+
+def _missing(st):
+    missing = list(asr_engine.missing_components(st["engine"], st["model"]))
+    if st.get("diarize") and not diarize.downloaded():
+        missing.append("说话人分离模型")
+    return missing
+
+
+def _new_file(path):
+    return dict(path=path, status=ST_PENDING, elapsed="", outputs=[], error="",
+                recovery=None, preview={}, settings={}, duration=0., detected=0, labels=0,
+                order=[], asr_seconds=0.)
 
 
 class App:
     def __init__(self, root: tk.Tk):
         self.root = root
-        root.title("离线语音批量转写")
-        root.minsize(860, 540)
-
-        self.model = None
-        self.loaded_model_name = None
-        self.worker = None
+        root.title("离线语音转写  2.0  ·  ASRWrite")
+        self.model = self.loaded_model_name = self.worker = None
         self.stop_event = threading.Event()
-        self._dl_win = None  # 首次下载的进度窗口（Toplevel），仅 UI 线程触碰
-        self.msg_q: queue.Queue = queue.Queue()
-        self.files: list[dict] = []  # {path, status, elapsed, outputs, error}
-
-        s = load_settings()
-        self.settings = s
-        self._build_ui(s)
+        self.cancel_event = threading.Event()
+        self.msg_q = queue.Queue()
+        self.files = []
+        self.running = self._retrying = self._closing = False
+        self._selected = self._active = None
+        self._downloading = self._writing = False
+        self._phase = self._last_error = ""
+        self._device_info = {}
+        self._last_load = self._last_asr = 0.
+        self._batch = {}
+        self._loading_settings = True
+        self._layout = None
+        self.settings = s = {**defaults(), **load_settings()}
+        if s["engine"] not in asr_engine.ENGINES:
+            s["engine"] = "whisper"
+        if s["device"] not in ("cuda", "cpu"):
+            s["device"] = "cuda"
+        if not isinstance(s["formats"], list):
+            s["formats"] = ["txt"]
+        self._engine_key = s["engine"]
+        ui.build(self, s, FORMATS, PR_FONTS, _SPEAKER_COUNTS,
+                 {asr_engine.engine_label(k): k for k in asr_engine.ENGINES})
+        self._load_controls(s)
+        for var in (self.var_device, self.var_strict, self.var_task, self.var_diarize,
+                    *self.var_fmt.values()):
+            var.trace_add("write", self._options_changed)
+        self._loading_settings = False
+        self._set_running_ui(False)
+        self._render()
+        self._enable_drag_drop()
+        self.root.bind("<Control-o>", lambda _: self._add_files_dlg())
+        self.root.bind("<Control-Return>", lambda _: self._start())
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
-        self.root.after(100, self._poll)
+        self.root.after(80, self._poll)
 
-    # ---------------- UI ----------------
+    def _resize(self, _event=None):
+        narrow = self.workspace.winfo_width() < ui.px(self.root, 846)
+        width = max(1, self.canvas.winfo_width())
+        height = max(1, self.canvas.winfo_height())
+        content_h = max(height, ui.px(self.root, 440 if narrow else 230))
+        self.canvas.itemconfigure(self.span, width=width, height=content_h)
+        self.canvas.configure(scrollregion=(0, 0, width, content_h))
+        if content_h > height:
+            self.scroll.pack(side="right", fill="y", before=self.canvas)
+        else:
+            self.scroll.pack_forget()
+            self.canvas.yview_moveto(0)
+        if narrow == self._layout:
+            return
+        self._layout = narrow
+        self.content.columnconfigure(0, weight=1, uniform="cols")
+        self.content.columnconfigure(1, weight=0 if narrow else 1, uniform="cols" if not narrow else "")
+        self.content.rowconfigure(0, weight=1, uniform="rows")
+        self.content.rowconfigure(1, weight=1 if narrow else 0, uniform="rows" if narrow else "")
+        self.queue_pane.grid(row=0, column=0, sticky="nsew", padx=(0, 0 if narrow else 9))
+        self.detail_pane.grid(row=int(narrow), column=int(not narrow), sticky="nsew",
+                              padx=(0 if narrow else 9, 0), pady=(5 if narrow else 0, 0))
 
-    def _build_ui(self, s: dict):
-        pad = dict(padx=6, pady=4)
+    def _on_wheel(self, event):
+        if str(event.widget).startswith(str(self.content)) and not isinstance(
+                event.widget, (tk.Text, ttk.Treeview)):
+            self.canvas.yview_scroll(-3 if event.delta > 0 else 3, "units")
 
-        opt = ttk.LabelFrame(self.root, text="转写设置")
-        opt.pack(fill="x", padx=8, pady=(8, 4))
-        self.opt_frame = opt
+    def _scroll_to_focus(self, event):
+        if not self.scroll.winfo_manager() or not str(event.widget).startswith(str(self.content)):
+            return
+        target = event.widget
+        y = target.winfo_rooty() - self.canvas.winfo_rooty()
+        if y < 0 or y + target.winfo_height() > self.canvas.winfo_height():
+            top = target.winfo_rooty() - self.content.winfo_rooty()
+            self.canvas.yview_moveto(max(0, top - 12) / max(1, self.content.winfo_height()))
 
-        row1 = ttk.Frame(opt)
-        row1.pack(fill="x", **pad)
-        ttk.Label(row1, text="引擎:").pack(side="left")
-        self._engine_keys = list(asr_engine.ENGINES)
-        self._engine_map = {asr_engine.engine_label(k): k for k in self._engine_keys}
-        self.var_engine = tk.StringVar()
-        self.cmb_engine = ttk.Combobox(row1, textvariable=self.var_engine,
-                                       state="readonly", width=12)
-        self.cmb_engine["values"] = list(self._engine_map)
-        engine = s.get("engine") if s.get("engine") in self._engine_keys else "whisper"
-        self._engine_key = engine
-        self.var_engine.set(asr_engine.engine_label(engine))
-        self.cmb_engine.pack(side="left", padx=(4, 14))
-        self.cmb_engine.bind("<<ComboboxSelected>>", self._on_engine_changed)
+    def _settings(self):
+        self.options.transient(self.root)
+        self.options.deiconify()
+        self.options.lift()
+        self.options.focus_set()
 
-        ttk.Label(row1, text="模型:").pack(side="left")
-        self.var_model = tk.StringVar()
-        self._model_map: dict[str, str] = {}  # 显示文案 -> 模型名
-        self.cmb_model = ttk.Combobox(row1, textvariable=self.var_model,
-                                      state="readonly", width=42)
+    def _load_controls(self, st):
+        self._loading_settings = True
+        self._engine_key = st["engine"]
+        self.var_engine.set(asr_engine.engine_label(self._engine_key))
         self._refresh_model_labels()
-        self._select_model_key(s["model"] if s["model"] else
-                               asr_engine.default_model(engine))
-        self.cmb_model.pack(side="left", padx=(4, 14))
-
-        ttk.Label(row1, text="语言:").pack(side="left")
-        self.cmb_lang = ttk.Combobox(row1, state="readonly", width=12)
+        self._select_model_key(st["model"] or asr_engine.default_model(self._engine_key))
         langs = asr_engine.engine_languages(self._engine_key)
         self.cmb_lang["values"] = [d for d, _ in langs]
-        self._lang_display = next(
-            (d for d, c in langs if c == s.get("language")), langs[0][0])
-        self.cmb_lang.set(self._lang_display)
-        self.cmb_lang.pack(side="left", padx=(4, 14))
+        self.cmb_lang.set(next((d for d, c in langs if c == st["language"]), langs[0][0]))
+        self.var_device.set(st["device"])
+        self.var_strict.set(st["strict_gpu"])
+        self.var_task.set(st["task"])
+        self.var_prompt.set(st["prompt"])
+        self.var_outdir.set(st["outdir"])
+        self.var_diarize.set(st["diarize"])
+        self.cmb_speakers.set(next((d for d, n in SPEAKER_CHOICES
+                                    if n == st["diarize_speakers"]), "自动"))
+        for key, var in self.var_fmt.items():
+            var.set(key in st["formats"])
+        self.var_prfont.set(next((k for k, v in PR_FONTS.items()
 
-        ttk.Label(row1, text="任务:").pack(side="left")
-        self.var_task = tk.StringVar(value=s.get("task", "transcribe"))
-        self.rbtn_transcribe = ttk.Radiobutton(
-            row1, text="转写原文", value="transcribe", variable=self.var_task)
-        self.rbtn_transcribe.pack(side="left", padx=(4, 2))
-        self.rbtn_translate = ttk.Radiobutton(
-            row1, text="翻译成英语", value="translate", variable=self.var_task)
-        self.rbtn_translate.pack(side="left", padx=(2, 0))
+                                  if v == st["prfont"]), "微软雅黑"))
+        self.var_prsize.set(st["prfontsize"])
+        self.var_prstroke.set(st["prstroke"])
+        self.var_prwidth.set(st["prwidth"])
+        self.var_prheight.set(st["prheight"])
+        self.var_prpreset.set(f'{st["prwidth"]} × {st["prheight"]}')
+        self.cmb_prfps.set(str(st["prfps"]))
+        self.var_submax.set(st["sub_max"])
+        self._loading_settings = False
+        self._options_changed()
 
-        row2 = ttk.Frame(opt)
-        row2.pack(fill="x", **pad)
-        ttk.Label(row2, text="输出格式:").pack(side="left")
-        self.var_fmt = {}
-        for key, label in FORMATS:
-            v = tk.BooleanVar(value=key in s.get("formats", ["txt", "srt"]))
-            self.var_fmt[key] = v
-            ttk.Checkbutton(row2, text=label, variable=v).pack(side="left", padx=3)
+    def _preset(self, name):
+        if self.running:
+            return
+        self._loading_settings = True
+        self.var_diarize.set(name == "多人访谈")
+        self.cmb_speakers.set("自动")
+        for key, var in self.var_fmt.items():
+            var.set(key == ("srt" if name == "视频字幕" else "txt"))
+        self._loading_settings = False
+        self._options_changed()
 
-        row3 = ttk.Frame(opt)
-        row3.pack(fill="x", **pad)
-        ttk.Label(row3, text="输出目录:").pack(side="left")
-        self.var_outdir = tk.StringVar(value=s.get("outdir", str(ROOT / "outputs")))
-        ttk.Entry(row3, textvariable=self.var_outdir).pack(
-            side="left", fill="x", expand=True, padx=4)
-        ttk.Button(row3, text="浏览...", command=self._pick_outdir).pack(side="left")
+    def _model_changed(self, _event=None):
+        self._select_model_key(self._selected_model_key())
+        self._options_changed()
 
-        row4 = ttk.Frame(opt)
-        row4.pack(fill="x", **pad)
-        ttk.Label(row4, text="提示词(可选):").pack(side="left")
-        self.var_prompt = tk.StringVar(value=s.get("prompt", ""))
-        self.ent_prompt = ttk.Entry(row4, textvariable=self.var_prompt)
-        self.ent_prompt.pack(side="left", fill="x", expand=True, padx=4)
-        self.lbl_prompt_hint = ttk.Label(row4, text="可引导专有名词/标点风格")
-        self.lbl_prompt_hint.pack(side="left")
-        self._apply_engine_capabilities()  # 非 Whisper 引擎置灰提示词与翻译
+    def _options_changed(self, *_):
+        if self._loading_settings or self.running:
+            return
+        self._loading_settings = True
+        try:
+            self._apply_engine_capabilities()
+            whisper = self._engine_key == "whisper"
+            self.lbl_pref.config(text="GPU 未通过加载时，默认改用 CPU 并提醒。" if whisper
+                                 else "此引擎使用 CPU，保留 Whisper 的设备偏好。")
+            for w in (self.rbtn_cpu, self.rbtn_gpu):
+                w.config(state="normal" if whisper else "disabled")
+            self.chk_strict.config(state="normal" if whisper and self.var_device.get() == "cuda"
+                                   else "disabled")
+            self.cmb_speakers.config(state="readonly" if self.var_diarize.get() else "disabled")
+            self._toggle_panels()
+            st = self._current_settings()
+            missing = _missing(st)
+            summary = "  ·  ".join(("缺少" + "、".join(missing) if missing else "模型齐备",
+                                    _preference(st), _summary(st)))
+            self.lbl_config.config(text=summary, foreground=ui.WARN if missing else ui.MUTED)
+            if self._batch:
+                self.lbl_device.config(text="上批  " + _device_text(self._device_info, self._batch))
+            else:
+                self.lbl_device.config(text=_device_text({}, st))
+        finally:
+            self._loading_settings = False
 
-        # 勾选 PR XML 后显示的参数面板
-        self.pr_panel = ttk.LabelFrame(self.root, text="PR XML 字幕参数（导入 Premiere 用）")
-        pr1 = ttk.Frame(self.pr_panel)
-        pr1.pack(fill="x", **pad)
-        ttk.Label(pr1, text="字体:").pack(side="left")
-        self.var_prfont = tk.StringVar()
-        self.cmb_prfont = ttk.Combobox(pr1, textvariable=self.var_prfont,
-                                       values=list(PR_FONTS), state="readonly", width=10)
-        self.var_prfont.set(next(
-            (d for d, n in PR_FONTS.items() if n == s.get("prfont", "Microsoft YaHei")),
-            "微软雅黑"))
-        self.cmb_prfont.pack(side="left", padx=(4, 14))
-        ttk.Label(pr1, text="字号:").pack(side="left")
-        self.var_prsize = tk.StringVar(value=str(s.get("prfontsize", 72)))
-        self.spn_prsize = ttk.Spinbox(pr1, from_=8, to=500, increment=2,
-                                      textvariable=self.var_prsize, width=5)
-        self.spn_prsize.pack(side="left", padx=(4, 14))
-        ttk.Label(pr1, text="描边宽度(像素):").pack(side="left")
-        self.var_prstroke = tk.StringVar(value=str(s.get("prstroke", 5)))
-        self.spn_prstroke = ttk.Spinbox(pr1, from_=0, to=100,
-                                        textvariable=self.var_prstroke, width=4)
-        self.spn_prstroke.pack(side="left", padx=(4, 0))
-        ttk.Label(pr1, text="单条字幕≤字数:").pack(side="left", padx=(10, 0))
-        self.var_submax = tk.StringVar(value=str(s.get("sub_max", 16)))
-        self.spn_submax = ttk.Spinbox(pr1, from_=8, to=80,
-                                      textvariable=self.var_submax, width=4)
-        self.spn_submax.pack(side="left", padx=(4, 0))
-
-        pr2 = ttk.Frame(self.pr_panel)
-        pr2.pack(fill="x", **pad)
-        ttk.Label(pr2, text="分辨率预设:").pack(side="left")
-        self.var_prpreset = tk.StringVar()
-        self.cmb_prpreset = ttk.Combobox(
-            pr2, textvariable=self.var_prpreset,
-            values=["1920 × 1080", "1280 × 720", "2560 × 1440", "3840 × 2160"],
-            state="readonly", width=12)
-        self.cmb_prpreset.set(f"{s.get('prwidth', 1920)} × {s.get('prheight', 1080)}")
-        self.cmb_prpreset.pack(side="left", padx=(4, 14))
-        self.cmb_prpreset.bind("<<ComboboxSelected>>", self._pr_preset_chosen)
-        ttk.Label(pr2, text="宽:").pack(side="left")
-        self.var_prwidth = tk.StringVar(value=str(s.get("prwidth", 1920)))
-        self.spn_prwidth = ttk.Spinbox(pr2, from_=16, to=8192, increment=2,
-                                       textvariable=self.var_prwidth, width=6)
-        self.spn_prwidth.pack(side="left", padx=(4, 14))
-        ttk.Label(pr2, text="高:").pack(side="left")
-        self.var_prheight = tk.StringVar(value=str(s.get("prheight", 1080)))
-        self.spn_prheight = ttk.Spinbox(pr2, from_=16, to=8192, increment=2,
-                                        textvariable=self.var_prheight, width=6)
-        self.spn_prheight.pack(side="left", padx=(4, 14))
-        ttk.Label(pr2, text="帧率:").pack(side="left")
-        self.cmb_prfps = ttk.Combobox(pr2, values=["25", "24", "30", "60"],
-                                      state="readonly", width=4)
-        self.cmb_prfps.set(str(s.get("prfps", 25)))
-        self.cmb_prfps.pack(side="left", padx=(4, 0))
-
-        self.var_fmt["prxml"].trace_add("write", lambda *_: self._toggle_pr_panel())
-        self._toggle_pr_panel()
-
-        bar = ttk.Frame(self.root)
-        bar.pack(fill="x", padx=8)
-        self.btn_add_files = ttk.Button(bar, text="添加文件", command=self._add_files_dlg)
-        self.btn_add_files.pack(side="left", padx=2)
-        self.btn_add_dir = ttk.Button(bar, text="添加文件夹", command=self._add_dir_dlg)
-        self.btn_add_dir.pack(side="left", padx=2)
-        self.btn_remove = ttk.Button(bar, text="移除选中", command=self._remove_selected)
-        self.btn_remove.pack(side="left", padx=2)
-        self.btn_clear = ttk.Button(bar, text="清空列表", command=self._clear_list)
-        self.btn_clear.pack(side="left", padx=2)
-        ttk.Button(bar, text="打开输出目录", command=self._open_outdir).pack(side="right", padx=2)
-
-        tree_frame = ttk.Frame(self.root)
-        tree_frame.pack(fill="both", expand=True, padx=8, pady=4)
-        cols = ("name", "dir", "status", "time")
-        self.tree = ttk.Treeview(tree_frame, columns=cols, show="headings", height=13)
-        self.tree.heading("name", text="文件名")
-        self.tree.heading("dir", text="所在目录")
-        self.tree.heading("status", text="状态")
-        self.tree.heading("time", text="耗时")
-        self.tree.column("name", width=230, anchor="w")
-        self.tree.column("dir", width=330, anchor="w")
-        self.tree.column("status", width=80, anchor="center")
-        self.tree.column("time", width=70, anchor="center")
-        vsb = ttk.Scrollbar(tree_frame, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=vsb.set)
-        self.tree.pack(side="left", fill="both", expand=True)
-        vsb.pack(side="right", fill="y")
-        self.tree.tag_configure(ST_DONE, foreground="#1a7f37")
-        self.tree.tag_configure(ST_FAILED, foreground="#c62828")
-        self.tree.tag_configure(ST_RUNNING, foreground="#1565c0")
-        self.tree.tag_configure(ST_SKIPPED, foreground="#9e9e9e")
-        self.tree.bind("<Double-1>", self._on_row_open)
-
-        bottom = ttk.Frame(self.root)
-        bottom.pack(fill="x", padx=8, pady=(0, 8))
-        self.btn_start = ttk.Button(bottom, text="开始转写", command=self._start)
-        self.btn_start.pack(side="left", padx=2)
-        self.btn_stop = ttk.Button(bottom, text="停止", command=self._stop, state="disabled")
-        self.btn_stop.pack(side="left", padx=2)
-        self.progress = ttk.Progressbar(bottom, mode="determinate", length=260)
-        self.progress.pack(side="left", padx=14)
-        self.lbl_status = ttk.Label(bottom, text="就绪。添加文件或直接拖入后点击「开始转写」。")
-        self.lbl_status.pack(side="left", padx=6)
-        self._enable_drag_drop()
-
-    # ---------------- 拖拽添加 ----------------
+    def _toggle_panels(self):
+        for pane in (self.prompt_panel, self.sub_panel, self.pr_panel):
+            pane.pack_forget()
+        if asr_engine.ENGINES[self._engine_key]["supports_prompt"]:
+            self.prompt_panel.pack(fill="x")
+        if any(self.var_fmt[k].get() for k in ("srt", "vtt", "prxml")):
+            self.sub_panel.pack(fill="x")
+        if self.var_fmt["prxml"].get():
+            self.pr_panel.pack(fill="x")
 
     def _enable_drag_drop(self):
         """整个窗口都可拖入文件/文件夹；未安装 tkinterdnd2 时静默跳过。"""
@@ -308,6 +355,8 @@ class App:
         register(self.root)
 
     def _on_drop(self, event):
+        if self.running:
+            return
         try:
             paths = [Path(p) for p in self.root.tk.splitlist(event.data)]
         except Exception:
@@ -324,14 +373,12 @@ class App:
         before = len(self.files)
         self._add_paths(files)
         added = len(self.files) - before
-        msg = f"拖入添加 {added} 个文件"
-        if skipped:
-            msg += f"，忽略 {skipped} 个非音视频文件"
-        self.lbl_status.config(text=msg)
+        if skipped and not added and not self._batch:
+            self.lbl_status.config(text=f"忽略 {skipped} 个非音视频文件")
 
     def _media_in_dir(self, d: str) -> list[str]:
         return sorted(str(p) for p in Path(d).rglob("*")
-                      if p.suffix.lower() in MEDIA_EXTS)
+                      if p.suffix.lower() in MEDIA_EXTS and p.is_file())
 
     # ---------------- 引擎与模型下拉框 ----------------
 
@@ -342,19 +389,9 @@ class App:
         # 语言列表随引擎联动：原语言不被新引擎支持时回退自动检测
         langs = asr_engine.engine_languages(self._engine_key)
         self.cmb_lang["values"] = [d for d, _ in langs]
-        lang_reset = False
         if self.cmb_lang.get() not in [d for d, _ in langs]:
             self.cmb_lang.set(langs[0][0])
-            lang_reset = True
-        self._apply_engine_capabilities()
-        if self._engine_key == "whisper":
-            note = "（原语言设置已回退自动检测）" if lang_reset else ""
-            self.lbl_status.config(text=f"已切换到 Whisper 引擎{note}。")
-        else:
-            note = "；原语言设置已回退" if lang_reset else ""
-            self.lbl_status.config(
-                text=f"已切换到 {asr_engine.engine_label(self._engine_key)} 引擎（CPU 转写，"
-                     f"提示词与英译功能仅 Whisper 支持）{note}。")
+        self._options_changed()
 
     def _apply_engine_capabilities(self):
         """按引擎注册表的能力标志置灰：提示词引导（Whisper/Qwen3 热词）与英译（仅 Whisper）。"""
@@ -363,9 +400,10 @@ class App:
             state="normal" if caps["supports_translate"] else "disabled")
         self.ent_prompt.config(
             state="normal" if caps["supports_prompt"] else "disabled")
-        if not caps["supports_prompt"]:
+        if not caps["supports_translate"]:
             self.var_task.set("transcribe")
-            self.lbl_prompt_hint.config(text="仅 Whisper 引擎支持提示词")
+        if not caps["supports_prompt"]:
+            self.lbl_prompt_hint.config(text="Whisper 支持提示词，Qwen3 支持热词")
         elif self._engine_key == "qwen3":
             self.lbl_prompt_hint.config(text="Qwen3 引擎：逗号分隔热词（如：Arc,PTT）")
         else:
@@ -385,7 +423,7 @@ class App:
     def _refresh_model_labels(self):
         """按当前引擎重建模型下拉项，标出哪些已下载；下载完成后再次调用以刷新标记。"""
         engine = self._engine_key
-        key = getattr(self, "model_key", None)
+        key = self._model_map.get(self.var_model.get())
         if key not in asr_engine.ENGINES[engine]["models"]:
             key = asr_engine.default_model(engine)
         self._model_map = {model_display(engine, m): m
@@ -394,12 +432,6 @@ class App:
         self._select_model_key(key)
 
     # ---------------- PR XML 参数面板 ----------------
-
-    def _toggle_pr_panel(self):
-        if self.var_fmt["prxml"].get():
-            self.pr_panel.pack(fill="x", padx=8, pady=(0, 4), after=self.opt_frame)
-        else:
-            self.pr_panel.pack_forget()
 
     def _pr_preset_chosen(self, _event=None):
         v = self.var_prpreset.get()
@@ -412,7 +444,7 @@ class App:
         def num(var, lo, hi, default):
             try:
                 v = int(float(str(var.get()).strip()))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return default
             return max(lo, min(hi, v))
 
@@ -429,23 +461,21 @@ class App:
     # ---------------- 文件列表 ----------------
 
     def _add_paths(self, paths: list[str]):
-        known = {f["path"].lower() for f in self.files}
-        added = 0
-        for p in paths:
-            pl = p.lower()
-            if pl in known:
-                continue
-            known.add(pl)
-            self.files.append({"path": p, "status": ST_PENDING,
-                               "elapsed": "", "outputs": [], "error": ""})
-            self.tree.insert("", "end", iid=str(len(self.files) - 1),
-                             values=(Path(p).name, str(Path(p).parent),
-                                     ST_PENDING, ""))
-            added += 1
-        if added:
-            self.lbl_status.config(text=f"已添加 {added} 个文件，共 {len(self.files)} 个待转写。")
+        if self.running:
+            return
+        before = len(self.files)
+        known = {f["path"].casefold() for f in self.files}
+        for path in paths:
+            path = str(path)
+            if path.casefold() not in known:
+                self.files.append(_new_file(path))
+                known.add(path.casefold())
+        if len(self.files) > before:
+            self._reindex(before)
 
     def _add_files_dlg(self):
+        if self.running:
+            return
         exts = " ".join(f"*{e}" for e in sorted(MEDIA_EXTS))
         paths = filedialog.askopenfilenames(
             title="选择音频/视频文件",
@@ -453,6 +483,8 @@ class App:
         self._add_paths(list(paths))
 
     def _add_dir_dlg(self):
+        if self.running:
+            return
         d = filedialog.askdirectory(title="选择文件夹（递归扫描其中的音视频文件）")
         if not d:
             return
@@ -462,46 +494,6 @@ class App:
             return
         self._add_paths(found)
 
-    def _remove_selected(self):
-        for iid in reversed(self.tree.selection()):
-            self.files.pop(int(iid))
-            self.tree.delete(iid)
-        self._reindex()
-
-    def _clear_list(self):
-        self.files.clear()
-        for iid in self.tree.get_children():
-            self.tree.delete(iid)
-        self.progress.config(value=0)
-        self.lbl_status.config(text="已清空列表。")
-
-    def _reindex(self):
-        # iid 必须等于 self.files 下标，直接整体重建最稳妥
-        for iid in self.tree.get_children():
-            self.tree.delete(iid)
-        for i, f in enumerate(self.files):
-            self.tree.insert("", "end", iid=str(i), values=(
-                Path(f["path"]).name, str(Path(f["path"]).parent),
-                f["status"], f["elapsed"]), tags=(f["status"],))
-
-    def _on_row_open(self, _event):
-        sel = self.tree.focus()
-        if not sel:
-            return
-        info = self.files[int(sel)]
-        if info["status"] == ST_FAILED and info["error"]:
-            messagebox.showerror("错误详情", info["error"], parent=self.root)
-            return
-        for out in info.get("outputs", []):
-            if Path(out).exists():
-                subprocess.Popen(["explorer", "/select,", str(Path(out))])
-                return
-        outdir = Path(self.var_outdir.get())
-        if outdir.exists():
-            subprocess.Popen(["explorer", str(outdir)])
-
-    # ---------------- 开始/停止 ----------------
-
     def _pick_outdir(self):
         d = filedialog.askdirectory(title="选择输出目录", initialdir=self.var_outdir.get())
         if d:
@@ -510,6 +502,8 @@ class App:
     def _current_settings(self) -> dict:
         st = {
             "engine": self._engine_key,
+            "device": self.var_device.get(),
+            "strict_gpu": self.var_strict.get(),
             "model": self._selected_model_key(),
             "language": dict(asr_engine.engine_languages(self._engine_key)).get(
                 self.cmb_lang.get(), ""),
@@ -517,315 +511,597 @@ class App:
             "formats": [k for k, v in self.var_fmt.items() if v.get()],
             "outdir": self.var_outdir.get(),
             "prompt": self.var_prompt.get().strip(),
+            "diarize": bool(self.var_diarize.get()),
+            "diarize_speakers": _SPEAKER_COUNTS.get(self.cmb_speakers.get(), 0),
         }
         st.update(self._pr_style())
         return st
 
-    def _start(self):
-        if self.worker and self.worker.is_alive():
-            return
-        st = self._current_settings()
-        if not st["formats"]:
-            messagebox.showwarning("提示", "请至少勾选一种输出格式。", parent=self.root)
-            return
-        pending = [(i, f["path"]) for i, f in enumerate(self.files)
-                   if f["status"] != ST_DONE]
-        if not pending:
-            messagebox.showinfo("提示", "列表里没有待转写的文件（已完成的不会被重复转写，"
-                                        "如需重跑请先移除再添加）。", parent=self.root)
-            return
-        try:
-            Path(st["outdir"]).mkdir(parents=True, exist_ok=True)
-        except OSError as e:
-            messagebox.showerror("错误", f"输出目录不可用:\n{e}", parent=self.root)
-            return
 
-        self.settings = st
-        self._save_settings(st)
-        for i, _ in pending:
-            self._set_row(i, status=ST_PENDING)
-        self.stop_event.clear()
-        self._set_running_ui(True, len(pending))
-        if st["engine"] == "whisper":
-            status = "准备中..." if asr_engine.whisper_cuda_available() else \
-                "警告: 未检测到 CUDA，将使用 CPU（速度慢）。"
+    def _held(self):
+        return next((i for i, f in enumerate(self.files) if f.get("recovery")), None)
+
+    def _discard(self, ids):
+        held = self._held()
+        if held is None or held not in ids:
+            return True
+        return messagebox.askyesno(
+            "放弃暂存文稿？", "有一项写出未完成。继续将丢失内存中的文稿，已写出的文件会保留。"
+            "\n返回后可选择「换目录重试写出」。", parent=self.root)
+
+    def _remove_selected(self):
+        ids = {int(iid) for iid in self.tree.selection()}
+        if not self.running and ids and self._discard(ids):
+            self.files[:] = [f for i, f in enumerate(self.files) if i not in ids]
+            self._reindex()
+
+    def _clear_list(self):
+        if not self.running and self._discard(range(len(self.files))):
+            self.files.clear()
+            self._reindex()
+
+    def _reindex(self, select=0):
+        self.tree.delete(*self.tree.get_children())
+        for i, f in enumerate(self.files):
+            self.tree.insert("", "end", iid=str(i))
+            self._paint_row(i)
+        if self.files:
+            self._focus(select)
         else:
-            status = f"准备中（{asr_engine.engine_label(st['engine'])}，CPU 转写）..."
-        self.lbl_status.config(text=status)
-        self.worker = threading.Thread(
-            target=self._work, args=(st, pending, len(pending)), daemon=True)
+            self._selected = None
+        self._render()
+
+    def _paint_row(self, i):
+        f = self.files[i]
+        name = Path(f["path"]).name
+        if f.get("version"):
+            name = f'[{f["version"]}]  {name}'
+        status = "写出失败" if f.get("recovery") else f["status"]
+        self.tree.item(str(i), values=(name, f["elapsed"], status), tags=(f["status"],))
+
+    def _focus(self, i):
+        self._selected = i
+        self.tree.selection_set(str(i))
+        self.tree.focus(str(i))
+        self.tree.see(str(i))
+        self._show()
+
+    def _selection_changed(self, _event=None):
+        sel = self.tree.selection()
+        if not sel:
+            self._selected = None
+        else:
+            self._selected = int(self.tree.focus() if self.tree.focus() in sel else sel[0])
+        self._show()
+        self._buttons()
+
+    def _on_row_open(self, _event=None):
+        if self._selected is not None:
+            self.tabs.select(3)
+            self._show()
+            self.views["details"].focus_set()
+
+    def _context(self, event):
+        iid = self.tree.identify_row(event.y)
+        if iid:
+            self._focus(int(iid))
+            self._more(event)
+
+    def _more(self, event=None):
+        if self._selected is None:
+            return
+        f = self.files[self._selected]
+        m = tk.Menu(self.root, tearoff=False)
+        if f["outputs"]:
+            for path in f["outputs"]:
+                m.add_command(label=f"定位  {Path(path).suffix[1:].upper()}",
+                              command=lambda p=path: self._locate(p))
+            m.add_separator()
+        m.add_command(label="查看参数与文件", command=self._on_row_open)
+        if not self.running and f["settings"]:
+            m.add_command(label="沿用此项参数", command=lambda: self._load_controls(f["settings"]))
+            if self._held() is None:
+                m.add_separator()
+                m.add_command(label="按原参数试跑前 30 秒",
+                              command=lambda: self._rerun(clip=True))
+                if asr_engine.ENGINES[f["settings"]["engine"]]["supports_prompt"]:
+                    m.add_command(label="清空提示词试跑前 30 秒",
+                                  command=lambda: self._rerun(clip=True, blank=True))
+        if not self.running and f.get("recovery"):
+            m.add_command(label="换目录重试写出", command=self._recover)
+        try:
+            if event:
+                m.tk_popup(event.x_root, event.y_root)
+            else:
+                m.tk_popup(self.btn_more.winfo_rootx(),
+                           self.btn_more.winfo_rooty() + self.btn_more.winfo_height())
+        finally:
+            m.destroy()
+
+    def _locate(self, path):
+        try:
+            if not Path(path).exists():
+                raise OSError
+            subprocess.Popen(["explorer", "/select,", str(Path(path).absolute())])
+        except OSError:
+            messagebox.showerror("无法定位", "文件已移动，或无法打开资源管理器。", parent=self.root)
+
+    def _open_outdir(self):
+        if self.running:
+            path = self._batch["outdir"]
+        elif self._selected is not None and self.files[self._selected]["outputs"]:
+            path = Path(self.files[self._selected]["outputs"][-1]).parent
+        else:
+            path = self.var_outdir.get()
+        try:
+            outdir = Path(path)
+            outdir.mkdir(parents=True, exist_ok=True)
+            subprocess.Popen(["explorer", str(outdir.absolute())])
+        except (OSError, ValueError):
+            messagebox.showerror("无法打开目录", "请检查目录和写入权限。", parent=self.root)
+
+    def _show(self):
+        if self._selected is None:
+            self.lbl_name.configure(text="文件详情")
+            self.lbl_detail.configure(text="选择文件后查看进度、参数或结果。")
+            self.tabs.pack_forget()
+            self.live.pack_forget()
+            return
+        f = self.files[self._selected]
+        st = f["settings"]
+        self.lbl_name.configure(text=Path(f["path"]).name)
+        if f["status"] == ST_RUNNING:
+            self.tabs.pack_forget()
+            self.live.pack(fill="both", expand=True)
+            self.lbl_detail.configure(text=_summary(st))
+            self._live_progress()
+            return
+        self.live.pack_forget()
+        self.tabs.pack(fill="both", expand=True)
+        self.lbl_detail.configure(text=self._metadata(f))
+        lines = [f["error"], _record(st), f'源文件  {f["path"]}']
+        if f["outputs"]:
+            lines.append("已写出 · 更多操作可定位文件\n" + "\n".join(f["outputs"]))
+        if f.get("device"):
+            lines.append(_device_text(f["device"], st) + f' · 识别耗时 {f["asr_seconds"]:.2f} 秒')
+        if f["order"]:
+            lines.append("首次出现  " + " → ".join(f["order"]))
+        if f.get("previous"):
+            lines.append("上次参数\n" + _record(f["previous"]))
+        ui.set_text(self.views["details"], "\n\n".join(x for x in lines if x))
+        empty = "未检测到可显示的文字。" if f["status"] == ST_DONE else "暂无预览"
+        for key in ("text", "timestamps", "subtitles"):
+            ui.set_text(self.views[key], f["preview"].get(key) or empty)
+        if f["error"] or not f["preview"]:
+            self.tabs.select(3)
+
+    @staticmethod
+    def _metadata(f):
+        fields = [f["status"] if not f.get("recovery") else "写出失败"]
+        if f["duration"]:
+            fields.append("时长 " + _clock(f["duration"]))
+        if f["elapsed"]:
+            fields.append("用时 " + f["elapsed"])
+        if f["settings"].get("diarize") and f["preview"]:
+            fields.append(f'检测 {f["detected"]} 人 · 文稿 {f["labels"]} 人')
+        return "  ·  ".join(fields)
+
+    def _render(self):
+        for status, color in ((ST_DONE, ui.TEAL), (ST_RUNNING, "#246694"),
+                              (ST_FAILED, ui.RED), (ST_CANCELLED, ui.WARN)):
+            self.tree.tag_configure(status, foreground=color)
+        if self.files:
+            self.empty.place_forget()
+        else:
+            self.empty.place(relx=0, rely=0, y=ui.px(self.root, 30), relwidth=1,
+                             relheight=1, height=-ui.px(self.root, 30))
+        states = [f["status"] for f in self.files]
+        self.lbl_counts.config(text=f"队列 {len(states)}    完成 {states.count(ST_DONE)}    "
+                               f"失败 {states.count(ST_FAILED)}    等待 {states.count(ST_PENDING)}    "
+                               f"取消 {states.count(ST_CANCELLED)}")
+        self._show()
+        self._buttons()
+
+    def _buttons(self):
+        held = self._held() is not None
+        run = self.running
+        selected = self._selected is not None
+        self.btn_more.config(state="normal" if selected else "disabled")
+        self.btn_again.config(state="normal" if selected and not run and not held else "disabled")
+        for btn in (self.btn_cancel, self.btn_stop, self.btn_retry, self.btn_recover):
+            btn.pack_forget()
+        if run and not self._retrying:
+            self.btn_stop.pack(side="left", padx=(0, 6))
+            self.btn_cancel.pack(side="left")
+        elif held:
+            self.btn_recover.pack(side="left")
+            self.btn_recover.config(state="disabled" if run else "normal")
+        else:
+            self.btn_retry.pack(side="left")
+            self.btn_retry.config(state="normal" if not run and any(
+                f["status"] == ST_FAILED for f in self.files) else "disabled")
+        self.btn_start.config(state="disabled" if run or held else "normal")
+
+    def _start(self):
+        self._begin([i for i, f in enumerate(self.files)
+                     if f["status"] in (ST_PENDING, ST_CANCELLED, ST_SKIPPED)])
+
+    def _retry_failed(self):
+        self._begin([i for i, f in enumerate(self.files) if f["status"] == ST_FAILED])
+
+    def _rerun(self, clip=False, blank=False):
+        if self._selected is None or self.running:
+            return
+        old = self.files[self._selected]
+        st = self._current_settings()
+        if clip:
+            st = dict(old["settings"], clip_seconds=30)
+            if blank:
+                st["prompt"] = ""
+        self._begin([self._selected], st, rerun=True)
+
+    def _begin(self, ids, st=None, rerun=False):
+        if self.running or self._held() is not None:
+            return
+        if not ids:
+            messagebox.showinfo("没有待处理文件", "请添加文件、重新转写选中项，或选择仅重试失败项。",
+                                parent=self.root)
+            return
+        st = dict(st or self._current_settings())
+        if not st["formats"] or not st["outdir"].strip():
+            messagebox.showwarning("检查转写设置", "请指定保存位置并至少选择一种输出格式。",
+                                   parent=self.root)
+            return
+        missing = _missing(st)
+        if missing and not messagebox.askyesno(
+
+                "缺少模型或运行库", "还需补齐" + "、".join(missing) +
+                "。是否联网下载这些组件并继续？\n音频和转写内容留在本机。", parent=self.root):
+            return
+        st["allow_download"] = bool(missing)
+        if not asr_engine.ENGINES[st["engine"]]["supports_prompt"]:
+            st["prompt"] = ""
+        self._warning("")
+        self._save_settings(self._current_settings())
+        pending = []
+        for i in ids:
+            f = self.files[i]
+            if rerun and (st.get("clip_seconds") or f["status"] == ST_DONE):
+                new = _new_file(f["path"])
+                new["version"] = "试跑" if st.get("clip_seconds") else "重跑"
+                new["previous"] = f["settings"]
+                self.files.append(new)
+                i = len(self.files) - 1
+                self.tree.insert("", "end", iid=str(i))
+                f = new
+            f.update(status=ST_PENDING, settings=st, error="", elapsed="")
+            self._paint_row(i)
+            pending.append((i, f["path"]))
+        self._batch = st
+        self._device_info = {}
+        self._last_load = self._last_asr = 0.
+        self._phase = "正在准备"
+        self._began = self._updated = time.monotonic()
+        self._downloading = self._writing = False
+        self.stop_event.clear()
+        self.cancel_event.clear()
+        self.lbl_config.configure(text="  ·  ".join((asr_engine.engine_label(st["engine"]),
+                                                    st["model"], _preference(st), _summary(st))),
+                                  foreground=ui.MUTED)
+        self.lbl_device.configure(text="正在检查显卡加速" if "GPU" in _preference(st) else _preference(st))
+        self._focus(ids[0] if not rerun else pending[0][0])
+        self._set_running_ui(True, len(pending))
+        self._render()
+        self.worker = threading.Thread(target=self._work, args=(st, pending, len(pending)),
+                                       daemon=True)
         self.worker.start()
+
+    def _set_running_ui(self, running: bool, total: int = 0):
+        self.running = running
+
+        def lock(w):
+            if w is self.btn_settings_done:
+                return
+            if isinstance(w, (ttk.Checkbutton, ttk.Radiobutton, ttk.Entry, ttk.Menubutton,
+                              ttk.Button)):
+                state = "readonly" if isinstance(w, ttk.Combobox) else "normal"
+                w.configure(state="disabled" if running else state)
+            for child in w.winfo_children():
+                lock(child)
+
+        for w in (self.cmb_engine, self.cmb_model, self.cmb_lang, self.ent_outdir, self.btn_pick,
+                  self.btn_add_files, self.btn_add_dir, self.btn_remove, self.btn_clear,
+                  self.btn_preset, self.options):
+            lock(w)
+        self.btn_stop.config(state="normal" if running else "disabled")
+        self.btn_cancel.config(state="normal" if running else "disabled", text="中止当前文件")
+        if running and not self._retrying:
+            self.progress.config(maximum=max(1, total), value=0)
+            self.lbl_batch.config(text=f"本批  0 / {total}")
+        elif not running:
+            self._options_changed()
+        self._buttons()
+
+    def _work(self, st, pending, total):
+        batch_worker.work(self, st, pending, total)
 
     def _stop(self):
         self.stop_event.set()
-        self.lbl_status.config(text="停止中（当前文件完成后生效）...")
+        self.btn_stop.config(state="disabled")
+        self._tick()
 
-    def _set_running_ui(self, running: bool, total: int = 0):
-        state = "disabled" if running else "normal"
-        for b in (self.btn_add_files, self.btn_add_dir, self.btn_remove,
-                  self.btn_clear, self.btn_start):
-            b.config(state=state)
-        self.btn_stop.config(state="normal" if running else "disabled")
-        for w in (self.cmb_engine, self.cmb_model, self.cmb_lang, self.cmb_prfps,
-                  self.cmb_prfont, self.cmb_prpreset):
-            w.config(state="disabled" if running else "readonly")
-        for w in (self.spn_prsize, self.spn_prstroke, self.spn_prwidth,
-                  self.spn_prheight, self.spn_submax):
-            w.config(state="disabled" if running else "normal")
-        self.progress.config(maximum=max(total, 1), value=0)
+    def _cancel(self):
+        self.cancel_event.set()
+        self.btn_stop.config(state="disabled")
+        self.btn_cancel.config(state="disabled")
+        self._tick()
 
-    def _set_row(self, idx: int, status: str | None = None,
-                 elapsed: str | None = None):
-        f = self.files[idx]
-        if status is not None:
-            f["status"] = status
-        if elapsed is not None:
-            f["elapsed"] = elapsed
-        self.tree.item(str(idx), values=(
-            Path(f["path"]).name, str(Path(f["path"]).parent),
-            f["status"], f["elapsed"]), tags=(f["status"],))
+    def _recover(self, directory=None):
+        i = self._held()
+        if self.running or i is None:
+            return
+        directory = directory or filedialog.askdirectory(title="选择保存目录 · 只重试未写出的格式",
+                                                         parent=self.root)
+        if not directory:
+            return
+        self._focus(i)
+        recovery = self.files[i]["recovery"]
 
-    # ---------------- 后台转写线程 ----------------
+        def write():
+            try:
+                outputs, held, error = batch_worker.retry_write(recovery, directory)
+            except Exception:
+                outputs, held, error = list(recovery.outputs), recovery, "写出失败，文稿仍在内存中。"
+            self.msg_q.put(("recovered", i, outputs, held, error))
 
-    def _work(self, st: dict, pending: list[tuple[int, str]], total: int):
-        q = self.msg_q
-        engine = st["engine"]
-        done = 0
-        try:
-            model_key = st["model"]
-            if self.loaded_model_name != (engine, model_key) or self.model is None:
-                # 下载进度走独立进度窗口（download_progress 消息驱动），
-                # 状态栏保持一句"正在加载"即可，不再重复提示首次需下载
-                q.put(("status", f"正在加载 {asr_engine.engine_label(engine)} "
-                                 f"模型 {model_key}..."))
-                self.model = None
-                dl_name = f"{asr_engine.engine_label(engine)} {model_key}"
+        self._retrying = True
+        self._set_running_ui(True)
+        self.lbl_status.configure(text="正在补写未完成的格式…")
+        self.worker = threading.Thread(target=write, daemon=True)
+        self.worker.start()
 
-                def download_progress(done_bytes: int, total_bytes: int):
-                    q.put(("download_progress", done_bytes, total_bytes, dl_name))
+    def _warning(self, text):
+        self.lbl_warning.config(text=text)
+        if text:
+            self.warning.pack(fill="x", before=self.workspace, pady=(0, 5))
+        else:
+            self.warning.pack_forget()
 
-                try:
-                    if engine == "whisper":
-                        device = "cuda" if asr_engine.whisper_cuda_available() else "cpu"
-                        self.model = asr_engine.load(
-                            engine, model_key, device=device,
-                            progress_cb=download_progress,
-                            cancel_event=self.stop_event)
-                    else:
-                        # sherpa 系固定 CPU：实测其 CUDA EP 对这三个模型有
-                        # 正确性/性能问题（见 README「GPU 加速」），不启用
-                        device = "cpu"
-                        self.model = asr_engine.load(
-                            engine, model_key, device=device,
-                            progress_cb=download_progress,
-                            cancel_event=self.stop_event)
-                except asr_engine.DownloadCancelled:
-                    # 取消下载 = 连本次转写一起终止（未开始转写，无产物残留）
-                    q.put(("download_cancelled",))
-                    return
-                except Exception as e:
-                    q.put(("model_fail", str(e)))
-                    return
-                q.put(("download_end",))
-                self.loaded_model_name = (engine, model_key)
-                q.put(("status", f"{asr_engine.engine_label(engine)} 模型 {model_key} "
-                                 "加载完成，开始转写..."))
+    def _device(self, info):
+        self._device_info = dict(info)
+        self.lbl_device.config(text="本批  " + _device_text(info, self._batch))
+        if info.get("reason") and not self._batch.get("strict_gpu"):
+            self._warning("显卡加速未生效，已改用 CPU。耗时可能增加。")
 
-            outdir = Path(st["outdir"])
-            used_bases: set[str] = set()
-            ok = fail = 0
-            for idx, path in pending:
-                if self.stop_event.is_set():
-                    for j, _ in pending[done:]:
-                        q.put(("file_skip", j))
-                    q.put(("stopped", ok, fail))
-                    return
-                q.put(("file_start", idx))
-                t0 = time.time()
-                try:
-                    # 适配层统一输出 whisper 风格 result（text/segments/language），
-                    # fp16、提示词、CPU 回退等引擎差异都在 asr_engine 内部处理
-                    result = self.model.transcribe(
-                        path,
-                        language=st["language"] or None,
-                        task=st["task"],
-                        initial_prompt=st["prompt"] or None,
-                    )
-                    base = Path(path).stem
-                    exts = ["xml" if f == "prxml" else f for f in st["formats"]]
-                    n = 1
-                    while base in used_bases or any(
-                            (outdir / f"{base}.{ext}").exists() for ext in exts):
-                        n += 1
-                        base = f"{Path(path).stem} ({n})"
-                    used_bases.add(base)
-                    outputs = []
-                    # 字幕类输出（srt/vtt/prxml）先做断句；txt/json/tsv 保持原始分段
-                    if any(f in ("srt", "vtt", "prxml") for f in st["formats"]):
-                        sub_segs = sub_split.split_for_subtitles(
-                            result.get("segments", []),
-                            max_chars=int(st.get("sub_max", 16)))
-                        write_result = dict(result, segments=sub_segs)
-                    else:
-                        write_result = result
-                    for fmt, ext in zip(st["formats"], exts):
-                        # 输出名用格式扩展名（base.txt/base.srt）——曾误拼源音频
-                        # 后缀（base.mp3），txt/srt 互覆、outputs 列表指向不存在的
-                        # 文件，且输出目录=源目录时会覆盖源音频（V1.0 起的老 bug）
-                        target = outdir / f"{base}.{ext}"
-                        if fmt == "prxml":
-                            pr_xml.write_premiere_xml(
-                                write_result, str(outdir / f"{base}.xml"), base,
-                                fps=int(st.get("prfps", 25)),
-                                width=int(st.get("prwidth", 1920)),
-                                height=int(st.get("prheight", 1080)),
-                                font=st.get("prfont", "Microsoft YaHei"),
-                                font_size=int(st.get("prfontsize", 72)),
-                                stroke_width=int(st.get("prstroke", 5)))
-                        elif fmt in ("srt", "vtt"):
-                            writers.write(fmt, write_result, str(target))
-                        else:
-                            writers.write(fmt, result, str(target))  # txt/tsv/json 保持原始分段
-                        outputs.append(str(outdir / f"{base}.{ext}"))
-                    elapsed = time.time() - t0
-                    q.put(("file_done", idx, elapsed, outputs))
-                    ok += 1
-                except RuntimeError as e:
-                    if engine == "whisper" and "out of memory" in str(e).lower():
-                        fail += 1
-                        q.put(("file_fail", idx, elapsed_text(time.time() - t0),
-                               "GPU 显存不足（CUDA out of memory）。请换更小的模型或关闭占用显存的程序。"))
-                    else:
-                        fail += 1
-                        q.put(("file_fail", idx, elapsed_text(time.time() - t0),
-                               f"{type(e).__name__}: {e}"))
-                except Exception as e:
-                    fail += 1
-                    q.put(("file_fail", idx, elapsed_text(time.time() - t0),
-                           f"{type(e).__name__}: {e}"))
-                done += 1
-                q.put(("progress", done, total))
-            q.put(("all_done", ok, fail))
-        except Exception as e:  # 兜底：任何线程级异常都要让 UI 解锁
-            q.put(("fatal", f"{type(e).__name__}: {e}"))
+    def _live_progress(self):
+        if self._selected != self._active or self._active is None:
+            return
+        f = self.files[self._active]
+        done, total = f.get("asr", (0, 0))
+        asr = self._phase if not total else (
+            f"{_clock(done)} / {_clock(total)}   ·   {int(done * 100 / total)}%")
+        self.lbl_asr.config(text="语音识别    " + asr)
+        self.asr_progress.config(maximum=total or 1, value=done)
+        done_chunks, chunks = f.get("split", (0, 0))
+        if chunks:
+            split = f"CPU  第 {done_chunks} / {chunks} 块"
+        elif not self._batch.get("diarize"):
+            split = "未开启"
+        elif self._device_info.get("actual") == "cuda" or (total and done >= total):
+            split = "CPU  处理中"
+        else:
+            split = "等待语音识别完成"
+        self.lbl_split.config(text="说话人分离    " + split)
+        self.split_progress.config(maximum=chunks or 1, value=done_chunks)
+        now = time.monotonic()
+        self.lbl_elapsed.config(text=f"已用 {_clock(now - self._began)}   ·   "
+                                f"距上次进展 {int(now - self._updated)} 秒")
 
-    # ---------------- 消息轮询 ----------------
+    def _tick(self):
+        if not self.running or self._retrying:
+            return
+        phase = self._phase
+        if self.cancel_event.is_set():
+            if self._downloading:
+                phase = "正在取消下载，等待网络分块结束"
+            elif self._writing:
+                phase = "正在完成写出，之后停止"
+            else:
+                phase = "正在中止，等待加载或当前片段结束"
+        elif self.stop_event.is_set():
+            phase = "本文件完成后停止" if self._active is not None else "准备结束后停止"
+        self.lbl_status.configure(text=phase + "  ·  " + _clock(time.monotonic() - self._began))
+        self._live_progress()
 
     def _poll(self):
         try:
             while True:
-                msg = self.msg_q.get_nowait()
-                kind = msg[0]
-                if kind == "status":
-                    self.lbl_status.config(text=msg[1])
-                elif kind == "file_start":
-                    self._set_row(msg[1], status=ST_RUNNING, elapsed="")
-                elif kind == "file_done":
-                    self._set_row(msg[1], status=ST_DONE, elapsed=elapsed_text(msg[2]))
-                    self.files[msg[1]]["outputs"] = msg[3]
-                elif kind == "file_fail":
-                    self._set_row(msg[1], status=ST_FAILED, elapsed=msg[2])
-                    self.files[msg[1]]["error"] = msg[3]
-                    self.lbl_status.config(text=f"转写失败: {msg[3][:80]}")
-                elif kind == "file_skip":
-                    self._set_row(msg[1], status=ST_SKIPPED)
-                elif kind == "progress":
-                    self.progress.config(value=msg[1])
-                elif kind == "model_fail":
-                    self._finish(f"模型加载失败: {msg[1]}")
-                elif kind == "download_progress":
-                    self._show_dl_progress(msg[1], msg[2], msg[3])
-                elif kind == "download_end":
-                    self._close_dl_dialog()
-                elif kind == "download_cancelled":
-                    self._finish("已取消下载，本次转写已终止。")
-                elif kind == "stopped":
-                    self._finish(f"已停止（完成 {msg[1]} / 失败 {msg[2]}）。"
-                                 "再次点击「开始转写」会跳过已完成的文件。")
-                elif kind == "all_done":
-                    self._finish(f"全部完成：成功 {msg[1]} / 失败 {msg[2]}。结果在输出目录里。")
-                elif kind == "fatal":
-                    self._finish(f"发生异常: {msg[1]}")
+                self._message(self.msg_q.get_nowait())
         except queue.Empty:
             pass
-        self.root.after(100, self._poll)
+        self._tick()
+        if self._closing and not self.running:
+            self._closing = False
+            if self._on_close():
+                return
+        self.root.after(80, self._poll)
 
-    def _show_dl_progress(self, done: int, total: int, name: str):
-        """首次下载的进度窗口（worker 只投递消息，本方法仅 UI 线程执行）。"""
-        if self._dl_win is None or not self._dl_win.winfo_exists():
-            self._dl_win = tk.Toplevel(self.root)
-            self._dl_win.title("正在下载模型")
-            self._dl_win.transient(self.root)
-            self._dl_win.attributes("-topmost", True)
-            self._dl_win.resizable(False, False)
-            tk.Label(self._dl_win,
-                     text=f"首次使用 {name}，正在下载所需文件（模型/运行库）…").pack(
-                padx=16, pady=(14, 6))
-            self._dl_bar = ttk.Progressbar(self._dl_win, length=320)
-            self._dl_bar.pack(padx=16, pady=4)
-            self._dl_lbl = tk.Label(self._dl_win, text="")
-            self._dl_lbl.pack(padx=16, pady=(0, 6))
-            self._dl_btn = tk.Button(self._dl_win, text="取消下载",
-                                     command=self._cancel_dl)
-            self._dl_btn.pack(pady=(0, 12))
-            # 关窗 X 等价于取消：直接销毁窗口不会中止 worker，孤儿下载比
-            # 误取消更糟（用户会以为"停止不工作"）
-            self._dl_win.protocol("WM_DELETE_WINDOW", self._cancel_dl)
-        mb = f"{done / (1 << 20):.0f}MB"
-        if total:
-            if self._dl_bar.cget("mode") != "determinate":
-                self._dl_bar.stop()
-                self._dl_bar.config(mode="determinate")
-            self._dl_bar.config(maximum=total, value=done)
-            self._dl_lbl.config(text=f"{mb} / {total / (1 << 20):.0f}MB")
-        else:
-            if self._dl_bar.cget("mode") != "indeterminate":
-                self._dl_bar.config(mode="indeterminate")
-                self._dl_bar.start(50)
-            self._dl_lbl.config(text=f"已下载 {mb}")
+    def _message(self, msg):
+        kind = msg[0]
+        self._updated = time.monotonic()
+        if kind == "status":
+            self._phase = msg[1]
+            self._writing = "写出" in msg[1]
+            if self._writing:
+                self.btn_cancel.config(state="disabled")
+        elif kind == "device":
+            self._device(msg[1])
+            self._last_load = msg[2]
+        elif kind == "download_progress":
+            self._downloading = True
+            detail = f" / {msg[2]/1048576:.1f} MB" if msg[2] else ""
+            self._phase = f"下载 {msg[3]} · {msg[1]/1048576:.1f} MB{detail}"
+            self.btn_cancel.config(text="取消下载")
+        elif kind == "download_end":
+            self._downloading = False
+            self.btn_cancel.config(text="中止当前文件")
+        elif kind == "file_start":
+            self._active = i = msg[1]
+            self.files[i].update(status=ST_RUNNING, elapsed="", asr=(0, 0), split=(0, 0))
+            self._began = self._updated
+            self._writing = False
+            if not self.cancel_event.is_set():
+                self.btn_cancel.config(state="normal")
+            self._paint_row(i)
+            self._focus(i)
+            self._render()
+        elif kind in ("asr", "split"):
+            self.files[msg[1]][kind] = msg[2:4]
+            if kind == "asr" and msg[2] == msg[3] and self._batch.get("diarize"):
+                self._phase = "正在分离说话人"
+        elif kind == "duration":
+            self.files[msg[1]]["duration"] = msg[2]
+        elif kind in ("file_done", "file_fail", "file_cancel"):
+            i = msg[1]
+            f = self.files[i]
+            f["elapsed"] = elapsed_text(msg[2]) if isinstance(msg[2], (float, int)) else msg[2]
+            self._active = None
+            if kind == "file_cancel":
+                f["status"] = ST_CANCELLED
+            else:
+                failed = kind == "file_fail"
+                f.update(msg[4 + failed] if len(msg) > 4 + failed else {})
+                f.update(status=ST_FAILED if failed else ST_DONE, error=msg[3] if failed else "",
+                         outputs=msg[3 + failed] if len(msg) > 3 + failed else [])
+                self._last_asr = f["asr_seconds"]
+                if f.get("device"):
+                    self._device(f["device"])
+                if failed:
+                    self._last_error = f["error"]
+                    if not f.get("recovery") and self._device_info.get("actual") == "cuda":
+                        self._warning("文件转写失败  ·  " + f["error"])
+                if self._selected == i:
+                    self.tabs.select(3 if failed else 0)
+            self._paint_row(i)
+            self._render()
+        elif kind == "progress":
+            self.progress.config(value=msg[1], maximum=msg[2])
+            self.lbl_batch.config(text=f"本批  {msg[1]} / {msg[2]}")
+        elif kind == "recovered":
+            _, i, outputs, recovery, error = msg
+            self.files[i].update(outputs=outputs, recovery=recovery, error=error,
+                                 status=ST_FAILED if recovery else ST_DONE)
+            if error:
+                self._last_error = error
+            self._paint_row(i)
+            self._finish("仍有文件未写出，请查看详情。" if recovery else "所有格式已补写，原文件已保留。")
+        elif kind in ("model_fail", "fatal"):
+            self._last_error = msg[1]
+            label = "模型加载失败" if kind == "model_fail" else "转写中断"
+            self._warning(msg[1] if label in msg[1] else f"{label} · {msg[1]}")
+            self._finish("本批已停止，请查看原因。")
+        elif kind == "download_cancelled":
+            self._finish("已取消准备，本批未开始。")
+        elif kind in ("stopped", "all_done"):
+            title = "已停止" if kind == "stopped" else "本批结束"
+            if self._held() is not None:
+                title = "写出失败，文稿仅暂存在内存"
+            device = " · 已回退 CPU" if self._device_info.get("reason") else ""
+            self._finish(f"{title} · 成功 {msg[1]} / 失败 {msg[2]}{device}")
 
-    def _cancel_dl(self):
-        """取消下载（按钮或关窗 X）：先给即时反馈再置位，当前网络分块结束后中止。"""
-        try:
-            self._dl_btn.config(state="disabled", text="正在取消…")
-            self._dl_lbl.config(text="正在取消（等待当前网络分块结束，通常几秒）…")
-        except Exception:
-            pass
-        self.stop_event.set()
-
-    def _close_dl_dialog(self):
-        if getattr(self, "_dl_win", None) is not None \
-                and self._dl_win.winfo_exists():
-            self._dl_win.destroy()
-        self._dl_win = None
-
-    def _finish(self, text: str):
+    def _finish(self, text):
         self.lbl_status.config(text=text)
+        self.worker = self._active = None
+        self._retrying = False
+        self._refresh_model_labels()
         self._set_running_ui(False)
-        self._close_dl_dialog()  # 加载失败/终止时进度窗口可能还开着
-        self._refresh_model_labels()  # 若本次运行期间下载了新模型，刷新 ✓ 标记
-        self.worker = None
+        self._render()
 
-    def _open_outdir(self):
-        outdir = Path(self.var_outdir.get())
-        outdir.mkdir(parents=True, exist_ok=True)
-        subprocess.Popen(["explorer", str(outdir)])
+    def _diagnostic_text(self):
+        st = self._current_settings()
+        missing = _missing(st)
+        lines = ["ASRWrite 2.0  ·  离线诊断", "",
+                 f'当前选择    {asr_engine.engine_label(st["engine"])} {st["model"]}',
+                 f"设备偏好    {_preference(st)}",
+                 "本地模型    " + ("缺少" + "、".join(missing) if missing else "齐备")]
+        if self._batch:
+            lines.extend(["", f'最近一批    {self._batch["engine"]} {self._batch["model"]}',
+                          f"实际设备    {_device_text(self._device_info, self._batch)}",
+                          f"加载用时    {self._last_load:.2f} 秒",
+                          f"最近识别    {self._last_asr:.2f} 秒"])
+        reason = self._device_info.get("reason")
+        if reason:
+            lines.extend(["", "设备原因", reason])
+            if self._device_info.get("reason_code", "").startswith("dll_"):
+                lines.append("补齐配套依赖后，重启程序并用样音验证。")
+        if self._last_error:
+            lines.extend(["", "最近错误", self._last_error])
+        return "\n".join(lines)
 
-    def _save_settings(self, st: dict):
+    def _diagnose(self):
+        win = tk.Toplevel(self.root)
+        win.title("本地诊断 · 导出预览")
+        win.transient(self.root)
+        shell = ttk.Frame(win, padding=12)
+        shell.pack(fill="both", expand=True)
+        doc = self._diagnostic_text()
+
+        def save():
+            target = filedialog.asksaveasfilename(parent=win, defaultextension=".txt",
+                                                  initialfile="ASRWrite-诊断.txt")
+            if target:
+                try:
+                    Path(target).write_text(doc, encoding="utf-8")
+                except OSError:
+                    messagebox.showerror("无法导出", "请换一个目录重试。", parent=win)
+
+        def check():
+            if self.running:
+                return
+            self.model = self.loaded_model_name = None
+            self._refresh_model_labels()
+            self._options_changed()
+            win.destroy()
+            self._diagnose()
+
+        foot = ui.row(shell)
+        ui.button(foot, "导出这份诊断", save, "right")
+        ui.button(foot, "重新检测", check, state="disabled" if self.running else "normal")
+        ui.note(shell, text="此处只检查本地文件。下次转写时会重新加载模型、验证设备。").pack(pady=6)
+        view = ui.reader(shell, lines=16)
+        ui.set_text(view, doc)
+
+    def _save_settings(self, st):
+        import tempfile
+        tmp = None
         try:
-            SETTINGS_FILE.write_text(
-                json.dumps(st, ensure_ascii=False, indent=2), encoding="utf-8")
+            with tempfile.NamedTemporaryFile(dir=SETTINGS_FILE.parent, delete=False,
+                                             mode="w", encoding="utf-8") as output:
+                tmp = Path(output.name)
+                json.dump({**self.settings, **st}, output, ensure_ascii=False, indent=2)
+            tmp.replace(SETTINGS_FILE)
         except OSError:
-            pass
+            self._last_error = "设置保存失败，请检查程序目录的写入权限。"
+            self._warning(self._last_error)
+            if tmp:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def _on_close(self):
+        if self.running:
+            if not self._closing and messagebox.askokcancel(
+                    "退出文件转写", "正在处理。中止当前任务，等待安全停止后退出？"
+                    "\n已写出的文件将保留。", parent=self.root):
+                self._closing = True
+                self._cancel()
+            return False
+        if not self._discard(range(len(self.files))):
+            return False
         self._save_settings(self._current_settings())
-        if self.worker and self.worker.is_alive():
-            if not messagebox.askokcancel(
-                    "退出", "转写还在进行中，确定要退出吗？（当前文件会中断）", parent=self.root):
-                return
-            self.stop_event.set()
         self.root.destroy()
+        return True
 
 
 def elapsed_text(seconds: float) -> str:
@@ -842,10 +1118,59 @@ def model_display(engine: str, key: str) -> str:
         # 大小统一用注册表标注（whisper 已是 ctranslate2 格式，无 .pt 可 stat）
         return f"✓ {label}  已下载（{info.get('size', '')}）"
     return (f"{label}  未下载（约{info.get('size', '?')}，"
-            "选中后首次使用时自动下载）")
+            "开始前确认下载）")
+
+
+def _benchmark(args):
+    """打包验收用。走批量转写的同一条路径，记录冷、热耗时，不保存文稿或改设置。"""
+    import tempfile
+    from types import SimpleNamespace
+
+    if (len(args) not in (2, 3) or args[0] not in ("whisper", "qwen3")
+            or (len(args) == 3 and args[2] != "--diarize")):
+        raise ValueError("--benchmark whisper|qwen3 AUDIO [--diarize]")
+    engine, path = args[:2]
+    key = asr_engine.default_model(engine)
+    speakers = "--diarize" in args
+    if (not Path(path).is_file() or not asr_engine.is_downloaded(engine, key)
+            or (speakers and not diarize.downloaded())
+            or (engine == "whisper" and not asr_engine.whisper_backend_available()
+                and not asr_engine._runtime_ready())):
+        raise RuntimeError("请先准备本地样音、运行库和对应模型。")
+    worker = SimpleNamespace(msg_q=queue.Queue(), stop_event=threading.Event(),
+                             loaded_model_name=None, model=None)
+    with tempfile.TemporaryDirectory() as tmp:
+        settings = dict(engine=engine, model=key, language="", task="transcribe",
+                        prompt="", formats=["txt"], outdir=tmp, diarize=speakers)
+        for mode in ("cold", "warm"):
+            start = time.perf_counter()
+            App._work(worker, settings, [(0, path)], 1)
+            elapsed = time.perf_counter() - start
+            while not worker.msg_q.empty():
+                msg = worker.msg_q.get_nowait()
+                if msg[0] in ("file_fail", "model_fail", "fatal"):
+                    raise RuntimeError(msg[3] if msg[0] == "file_fail" else msg[-1])
+                if msg[0] == "file_done":
+                    size = Path(msg[3][0]).stat().st_size
+                    print(f"[benchmark] {engine} {worker.model.provider} {mode} "
+                          f"diarize={speakers} total={elapsed:.3f}s file={msg[2]:.3f}s "
+                          f"txt_bytes={size}", flush=True)
+                    break
+            else:
+                raise RuntimeError("转写未完成")
 
 
 def main():
+    if sys.argv[1:2] == ["--self-test"]:
+        import batch_selftest
+        return batch_selftest.run(sys.modules[__name__], sys.argv[2:])
+    if sys.argv[1:2] == ["--benchmark"]:
+        try:
+            _benchmark(sys.argv[2:])
+        except Exception as exc:
+            print(f"[benchmark] {type(exc).__name__}: {exc}", flush=True)
+            raise SystemExit(1)
+        return
     if TkinterDnD:
         try:
             root = TkinterDnD.Tk()

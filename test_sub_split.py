@@ -92,6 +92,17 @@ def test_subtitles_skips_invalid_segments():
     assert [s["text"] for s in subs] == ["正常的一句。"]
 
 
+def test_subtitles_passthrough_speaker():
+    # 说话人分离：同一原 segment 拆出的碎片继承同一 speaker；无 speaker 的
+    # segment 保持无该字段（输出层据此回退无说话人格式）
+    subs = split_for_subtitles([
+        {"start": 0.0, "end": 2.0, "text": "一二三四五。六七八九十。", "speaker": 0},
+        {"start": 2.0, "end": 3.0, "text": "下一句。"},
+    ])
+    assert all(s["speaker"] == 0 for s in subs[:2])
+    assert "speaker" not in subs[2]
+
+
 if __name__ == "__main__":
     _tests = [(n, f) for n, f in list(globals().items())
               if n.startswith("test_") and callable(f)]

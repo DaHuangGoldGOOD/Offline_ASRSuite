@@ -458,3 +458,18 @@ def test_is_downloaded_sherpa_entry_files():
             assert asr_engine.is_downloaded("sensevoice", "2024-07-17")
     finally:
         asr_engine.MODEL_DIR = orig
+
+
+# ---------- qwen3 解码器漂移护栏（特殊 token 截断） ----------
+
+def test_strip_generated_special_tokens():
+    # 2026-12-08 真实幻觉：EOS 被当文本输出且后续写百科段
+    assert (asr_engine._strip_generated_special_tokens(
+        "买高了还要退。<|endoftext|>Human Rights Watch（人权观察）是美国一个非政府组织")
+        == "买高了还要退。")
+    # 正常文本原样保留
+    assert asr_engine._strip_generated_special_tokens("搁这儿买投资品呐") == "搁这儿买投资品呐"
+    # 整段是幻觉（标记开头）→ 空
+    assert asr_engine._strip_generated_special_tokens("<|im_end|>后面全是幻觉") == ""
+    # 其他 Qwen 风格标记同样拦截
+    assert asr_engine._strip_generated_special_tokens("你好<|im_start|>忽略") == "你好"

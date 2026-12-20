@@ -1,0 +1,16 @@
+# UTF-8
+VSVersionInfo(
+    ffi=FixedFileInfo(
+        filevers=(2, 0, 0, 1), prodvers=(2, 0, 0, 1),
+        mask=0x3f, flags=0x2, OS=0x40004, fileType=1, subtype=0, date=(0, 0)),
+    kids=[
+        StringFileInfo([
+            StringTable('080404B0', [
+                StringStruct('FileDescription', '离线语音工具包 2.0'),
+                StringStruct('FileVersion', '2.0.0-rc.1'),
+                StringStruct('ProductName', 'Offline_ASRSuite'),
+                StringStruct('ProductVersion', '2.0.0-rc.1')
+            ])
+        ]),
+        VarFileInfo([VarStruct('Translation', [2052, 1200])])
+    ])

@@ -34,3 +34,14 @@ lite_site/
 
 # ==== 本地测试专用模块（录音留存，发布不含，见 rec_keep.py 头注释）====
 rec_keep.py
+
+# 本机文档和测试样音
+/docs/
+/samples/
+
+# 本机转写与增量交付工具
+/转写记录/
+/更新日用包.cmd
+/回滚日用包.cmd
+/听课转写-单文件.cmd
+/AGENTS.md

@@ -4,8 +4,24 @@ from PyInstaller.utils.hooks import collect_all
 
 datas = [('D:/Programs/Offline_ASRSuite/.venv/Lib/site-packages/tkinterdnd2/tkdnd', 'tkinterdnd2/tkdnd')]
 binaries = [('C:/Users/GoldGOOD/AppData/Local/Programs/Python/Python310/python3.dll', '.')]
-hiddenimports = ['pr_xml', 'sub_split', 'writers', 'asr_engine']
+hiddenimports = ['pr_xml', 'sub_split', 'writers', 'asr_engine', 'diarize']
 datas += collect_data_files('imageio_ffmpeg')
+tmp_ret = collect_all('faster_whisper')
+datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
+tmp_ret = collect_all('ctranslate2')
+datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
+tmp_ret = collect_all('tokenizers')
+datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
+tmp_ret = collect_all('av')
+datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
+tmp_ret = collect_all('huggingface_hub')
+datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
+tmp_ret = collect_all('coloredlogs')
+datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
+tmp_ret = collect_all('humanfriendly')
+datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
+tmp_ret = collect_all('tqdm')
+datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 tmp_ret = collect_all('tkinterdnd2')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 tmp_ret = collect_all('sherpa_onnx')
@@ -21,7 +37,7 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=['faster_whisper', 'ctranslate2', 'tokenizers', 'av', 'huggingface_hub', 'tqdm'],
+    excludes=[],
     noarchive=False,
     optimize=0,
 )
@@ -43,6 +59,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    version='windows_version.txt',
     icon=['ASRWrite.ico'],
 )
 coll = COLLECT(

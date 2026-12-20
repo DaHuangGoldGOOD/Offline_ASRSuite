@@ -108,6 +108,8 @@ def split_for_subtitles(segments: list[dict], max_chars: int = 16) -> list[dict]
 
     每条为 {"start", "end", "text"}；时间按各条字数占原 segment 字数的
     比例分配，最后一条的结束时间对齐原 segment 结束时间。
+    说话人分离时 segment 携带的 "speaker" 字段原样透传（同一原 segment
+    拆出的碎片继承同一说话人）。
     """
     subs: list[dict] = []
     max_chars = max(4, int(max_chars))
@@ -127,7 +129,10 @@ def split_for_subtitles(segments: list[dict], max_chars: int = 16) -> list[dict]
         acc = start
         for p in pieces:
             piece_end = min(acc + dur * len(p) / total, end)
-            subs.append({"start": round(acc, 3), "end": round(piece_end, 3), "text": p})
+            piece = {"start": round(acc, 3), "end": round(piece_end, 3), "text": p}
+            if "speaker" in seg:
+                piece["speaker"] = seg["speaker"]
+            subs.append(piece)
             acc = piece_end
         if subs:
             subs[-1]["end"] = round(end, 3)

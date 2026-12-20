@@ -1,7 +1,7 @@
 """离线 ASR HTTP 服务。
 
 启动: python server.py [--engine whisper] [--model medium] [--host 127.0.0.1] [--port 8000]
-引擎可选 whisper / sensevoice / paraformer，加载与转写统一走 asr_engine 适配层。
+引擎可选 whisper / sensevoice / paraformer / qwen3，加载与转写统一走 asr_engine 适配层。
 详见 README.md。
 """
 import argparse
@@ -18,6 +18,8 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, PlainTextResponse
 
 import asr_engine  # 本地模块：引擎适配层（下载/加载/统一转写接口）
+# 别名导入：/transcribe 的表单参数名 diarize 会遮蔽模块名，端点内一律用 diarize_mod
+import diarize as diarize_mod  # 本地模块：说话人分离（转写后处理，引擎无关）
 import writers  # 本地模块：转写结果写出（复刻 whisper 格式，lite 构建零 whisper 依赖）
 import pr_xml  # 本地模块：生成 Premiere 轨道字幕 XML
 import sub_split  # 本地模块：字幕断句
@@ -64,20 +66,37 @@ async def lifespan(_: FastAPI):
 app = FastAPI(title="Offline ASR API", version="1.1.0", lifespan=lifespan)
 
 
-def _run_transcribe(audio_path: str, language, task, initial_prompt) -> dict:
+def _run_transcribe(audio_path: str, language, task, initial_prompt,
+                    diarize_on: bool = False, num_speakers: int = 0) -> dict:
     try:
         with state["lock"]:
             # fp16 / 提示词 / 设备差异均由适配层处理；非 Whisper 引擎请求
             # translate 会在适配层抛错，端点层已提前拦截
-            return state["model"].transcribe(
-                audio_path,
+            audio = asr_engine._decode_audio(audio_path) if diarize_on else audio_path
+            options = dict(
                 language=language,
                 task=task,
                 initial_prompt=initial_prompt,
             )
+            if diarize_on:
+                # 外层锁仍隔离请求，同一文件的 GPU 识别和 CPU 分离可以并行。
+                def _dl(done: int, total: int):
+                    print(f"diarize model downloading {done / (1 << 20):.0f}MB"
+                          + (f" / {total / (1 << 20):.0f}MB" if total else ""))
+
+                def _chunk(processed: int, total: int):
+                    if total:
+                        print(f"diarizing {processed}/{total}")
+
+                result, n_spk = diarize_mod.transcribe_with_speakers(
+                    state["model"], audio, options, num_speakers=num_speakers or None,
+                    progress_cb=_dl, chunk_progress=_chunk)
+                print(f"diarize: {n_spk} speaker(s)")
+                return result
+            return state["model"].transcribe(audio, **options)
     except RuntimeError as e:
         msg = str(e)
-        if "Failed to load audio" in msg:
+        if isinstance(e, asr_engine.AudioDecodeError) or "Failed to load audio" in msg:
             raise HTTPException(400, "无法解码音频文件，请确认文件完整且为受支持的格式") from e
         if "translate" in msg:
             raise HTTPException(400, "translate 任务仅 Whisper 引擎支持") from e
@@ -94,6 +113,7 @@ def health():
         "model": state["model_name"],
         "device": state["device"],
         "gpu_name": asr_engine.gpu_name(),
+        "diarize_models": diarize_mod.downloaded(),  # 说话人分离模型是否就绪（缺失时首次请求自动下载）
     }
 
 
@@ -112,6 +132,8 @@ async def transcribe(
     pr_font_size: int = Form(72, description="prxml 字号"),
     pr_stroke_width: int = Form(5, description="prxml 描边宽度，0 为关闭描边"),
     sub_max_chars: int = Form(16, description="字幕单条最大字数（srt/vtt/prxml 断句用）"),
+    diarize: bool = Form(False, description="区分说话人（转写后附加声纹推理，txt/srt/json 携带说话人标签）"),
+    num_speakers: int = Form(0, description="说话人数：0=自动聚类，2~7=指定人数"),
 ):
     if task not in ("transcribe", "translate"):
         raise HTTPException(400, "task 只能为 transcribe 或 translate")
@@ -134,6 +156,9 @@ async def transcribe(
             400,
             f"response_format 只能为 {'、'.join(['json', 'verbose_json', *TEXT_FORMATS, 'prxml'])}",
         )
+    if num_speakers < 0 or num_speakers > diarize_mod.MAX_SPEAKERS:
+        raise HTTPException(
+            400, f"num_speakers 取值 0（自动）~ {diarize_mod.MAX_SPEAKERS}")
 
     suffix = Path(file.filename or "audio.wav").suffix or ".wav"
     tmp_dir = Path(tempfile.mkdtemp(prefix="whisper_api_"))
@@ -142,16 +167,26 @@ async def transcribe(
         tmp_path.write_bytes(await file.read())
         start = time.time()
         result = await run_in_threadpool(
-            _run_transcribe, str(tmp_path), language, task, initial_prompt
+            _run_transcribe, str(tmp_path), language, task, initial_prompt,
+            diarize, num_speakers
         )
         elapsed = time.time() - start
 
+        has_spk = diarize_mod.has_speaker(result)
         sub_segs = None
         if response_format in ("srt", "vtt", "prxml"):
             sub_segs = sub_split.split_for_subtitles(
                 result.get("segments", []),
                 max_chars=max(8, min(200, sub_max_chars)))
         write_result = dict(result, segments=sub_segs) if sub_segs is not None else result
+        # srt/vtt 专用：带「说话人N: 」前缀的字幕条目（prxml 本期不加标签）
+        srt_result = None
+        if has_spk and sub_segs is not None \
+                and response_format in ("srt", "vtt"):
+            prefixed = [dict(s, text=diarize_mod.subtitle_prefix(s["speaker"])
+                             + s["text"]) if "speaker" in s else dict(s)
+                        for s in sub_segs]
+            srt_result = dict(result, segments=prefixed)
         if response_format == "prxml":
             out_path = tmp_dir / "out.xml"
             pr_xml.write_premiere_xml(
@@ -163,7 +198,14 @@ async def transcribe(
         elif response_format in TEXT_FORMATS:
             # 写到独立输出文件再读回（不再依赖 whisper writer 的命名约定）
             out_path = tmp_dir / f"input.{response_format}"
-            writers.write(response_format, write_result, str(out_path))
+            if srt_result is not None:
+                writers.write(response_format, srt_result, str(out_path))
+            elif response_format == "txt" and has_spk:
+                # 对话合并式文稿：同说话人连续发言合并为「说话人N: 正文」
+                out_path.write_text(diarize_mod.dialogue_text(result) + "\n",
+                                    encoding="utf-8")
+            else:
+                writers.write(response_format, write_result, str(out_path))
             text = out_path.read_text(encoding="utf-8")
     finally:
         for p in tmp_dir.glob("*"):

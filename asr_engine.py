@@ -1,22 +1,23 @@
 """ASR 引擎适配层。
 
-统一 Whisper / SenseVoice / Paraformer 等本地引擎的模型下载、加载与转写接口，
+统一 Whisper / SenseVoice / Paraformer / Qwen3-ASR 的模型下载、加载与转写接口，
 对外输出与 openai-whisper 兼容的结果结构::
 
     {"text": str, "segments": [{"start": float, "end": float, "text": str}], "language": str}
 
-供 whisper.utils.get_writer / sub_split / pr_xml 直接消费，下游代码无需感知引擎差异。
+供 writers / sub_split / pr_xml 直接消费，下游代码无需感知引擎差异。
 
-sherpa-onnx 路线说明（sensevoice / paraformer 引擎）：
+sherpa-onnx 路线说明（sensevoice / paraformer / qwen3 引擎）：
 - int8 ONNX 模型，CPU 即可实时转写，不依赖 torch；
-- 长音频先经 silero VAD 分段（单段 <=20 秒），段边界作为时间戳来源；
+- 长音频先经 silero VAD 分段，段边界作为时间戳来源；
 - SenseVoice 开启 use_itn 自带标点，并可用 token 级时间戳按子句聚合，
   时间精度优于按字数比例分配；Paraformer 裸输出无标点，转写后由
   ct-transformer 标点模型补齐（模型包自动一并下载）；
-- 提示词引导（initial_prompt）是 Whisper 专属能力，其他引擎传入时忽略。
+- initial_prompt 在 Whisper 中作提示词，在 Qwen3 中作热词。
 """
 from __future__ import annotations
 
+import errno
 import os
 import re
 import shutil
@@ -25,7 +26,10 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
+import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -253,6 +257,71 @@ WHISPER_RUNTIME_DIR = ROOT / "runtime"
 _RUNTIME_MODULES = ("faster_whisper", "ctranslate2", "tokenizers")
 
 
+def _try_lock(file):
+    """尝试非阻塞文件锁，随文件句柄关闭自动释放。"""
+    try:
+        if os.name == "nt":
+            import msvcrt
+            file.seek(0)
+            msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError as exc:
+        if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+            raise
+        return False
+
+
+def _install_active(directory: Path) -> bool:
+    # 只读探测 OS 持锁状态，异常退出后残留的锁文件不影响用户手动离线补齐。
+    try:
+        with (directory / ".asr-install.lock").open("rb") as lock:
+            return not _try_lock(lock)
+    except FileNotFoundError:
+        return False
+
+
+@contextmanager
+def _install_guard(directory: Path, ready, cancel_event):
+    """仅首次安装写锁。进程退出时 OS 自动释放，下一次检查并补齐未完成的安装。
+
+    锁文件本身保留，避免在仍有等待者时删除并重建导致两把锁并存。就绪路径仅读。
+    ready 仅读取实际文件，锁状态由本函数处理，避免将自己的写锁误认为另一个进程。
+    """
+    _check_cancel(cancel_event)
+    if ready() and not _install_active(directory):
+        yield False
+        return
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / ".asr-install.lock").open("a+b") as lock:
+        while not _try_lock(lock):
+            _check_cancel(cancel_event)
+            time.sleep(.1)
+        _check_cancel(cancel_event)
+        yield not ready()
+
+
+def _extract_member(archive, member, dest, cancel_event):
+    """仅发布完整成员。异常或取消时旧文件仍可用，未写完的模型不会通过体积检查。"""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_name(dest.name + ".part")
+    try:
+        with archive.extractfile(member) as src, part.open("wb") as out:
+            while True:
+                _check_cancel(cancel_event)
+                chunk = src.read(1 << 20)
+                if not chunk:
+                    break
+                out.write(chunk)
+            if out.tell() != member.size:
+                raise OSError("解压文件长度不完整")
+        part.replace(dest)
+    finally:
+        part.unlink(missing_ok=True)
+
+
 def whisper_backend_available() -> bool:
     """当前环境是否已可用 Whisper 推理后端（faster-whisper 推理栈）。"""
     import importlib.util
@@ -274,31 +343,42 @@ def _inject_runtime_path() -> None:
         pass
 
 
+def _runtime_files_ready() -> bool:
+    return all((WHISPER_RUNTIME_DIR / m / "__init__.py").is_file() for m in _RUNTIME_MODULES)
+
+
 def _runtime_ready() -> bool:
-    d = WHISPER_RUNTIME_DIR
-    return (d / "faster_whisper" / "__init__.py").exists() \
-        and (d / "ctranslate2").is_dir()
+    return _runtime_files_ready() and not _install_active(WHISPER_RUNTIME_DIR)
 
 
-def ensure_whisper_runtime(progress_cb=None, cancel_event=None) -> None:
-    """确保 faster-whisper 推理栈可用（轻量版首次切 Whisper 引擎时调用）。
+def ensure_whisper_runtime(progress_cb=None, cancel_event=None, *, allow_download=True) -> None:
+    r"""确保 faster-whisper 推理栈可用（轻量版首次切 Whisper 引擎时调用）。
 
     全量构建/源码 venv 里推理栈本来就存在，直接返回；轻量构建依次尝试：
     exe 旁 runtime\ 已解压 → models\ 里的本地包 → 远程下载（并行分块）。
     """
     if whisper_backend_available():
         return
-    if _runtime_ready():
-        _inject_runtime_path()
-        return
-    WHISPER_RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    with _install_guard(WHISPER_RUNTIME_DIR, _runtime_files_ready, cancel_event) as install:
+        if install:
+            _install_whisper_runtime(progress_cb, cancel_event, allow_download)
+            if not _runtime_files_ready():
+                raise EngineError("load", "runtime", "Whisper 运行库不完整，请检查离线包。")
+    _inject_runtime_path()
 
+
+def _install_whisper_runtime(progress_cb, cancel_event, allow_download):
     # 1) 本地包（离线场景：手动把包放进 models\）
     local = MODEL_DIR / WHISPER_RUNTIME_PACK_NAME
-    if local.exists():
-        _extract_runtime(local)
-        _inject_runtime_path()
+    if _file_ok(local):
+        try:
+            _extract_runtime(local, cancel_event)
+        except (tarfile.TarError, EOFError) as exc:
+            raise EngineError("load", "runtime",
+                              "Whisper 离线运行库包损坏，请更换配套压缩包后重试。") from exc
         return
+    if not allow_download:
+        raise EngineError("load", "runtime", "缺少 Whisper 运行库，请检查离线包。")
 
     # 2) 远程下载
     # 明确说在下载"运行库"而非模型——✓ 判定只看模型文件，运行库是另一回事；
@@ -310,8 +390,7 @@ def ensure_whisper_runtime(progress_cb=None, cancel_event=None) -> None:
     for url in WHISPER_RUNTIME_URLS:
         try:
             _download_file(url, local, progress_cb, cancel_event)
-            _extract_runtime(local)
-            _inject_runtime_path()
+            _extract_runtime(local, cancel_event)
             return
         except DownloadCancelled:
             raise  # 取消不换源重试
@@ -324,22 +403,31 @@ def ensure_whisper_runtime(progress_cb=None, cancel_event=None) -> None:
         f"（已尝试 {len(WHISPER_RUNTIME_URLS)} 个下载源）: {last_err}")
 
 
-def _extract_runtime(tar_path: Path) -> None:
+def _extract_runtime(tar_path: Path, cancel_event=None) -> None:
     """解压运行库包到 runtime\（成员名必须是顶层目录/文件，防路径穿越）。"""
     import tarfile
-    print(f"[asr_engine] 解压 Whisper 运行库 {tar_path.name} -> {WHISPER_RUNTIME_DIR}")
+    print("[asr_engine] 解压 Whisper 运行库")
+    # 至少一个缺失的入口文件留到最后才发布。取消或崩溃后不会误把半套库判为可用。
+    entries = [(WHISPER_RUNTIME_DIR / m / "__init__.py").resolve() for m in _RUNTIME_MODULES]
+    last = next((p for p in entries if not p.is_file()), None)
+    pending = None
     with tarfile.open(tar_path, "r:bz2") as tf:
-        for m in tf.getmembers():
+        for m in tf:
+            _check_cancel(cancel_event)
             dest = (WHISPER_RUNTIME_DIR / m.name).resolve()
             if not dest.is_relative_to(WHISPER_RUNTIME_DIR.resolve()):
                 continue  # 跳过可疑成员
             if m.isdir():
                 dest.mkdir(parents=True, exist_ok=True)
                 continue
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            with tf.extractfile(m) as src, open(dest, "wb") as out:
-                shutil.copyfileobj(src, out)
-    print("[asr_engine] Whisper 运行库就绪")
+            if dest == last and m.isfile():
+                pending = m
+            elif m.isfile() and not dest.name.startswith(".asr-install"):
+                _extract_member(tf, m, dest, cancel_event)
+        if pending and all(p == last or p.is_file() for p in entries):
+            _extract_member(tf, pending, last, cancel_event)
+    if _runtime_files_ready():
+        print("[asr_engine] Whisper 运行库就绪")
 
 
 # 子句聚合按句末标点切分；句内的逗号等次级标点交给 sub_split 按比例分配
@@ -377,7 +465,7 @@ def has_cuda_driver() -> bool:
         import ctypes
         ctypes.WinDLL("nvcuda.dll")
         return True
-    except OSError:
+    except (OSError, AttributeError):
         return False
 
 
@@ -393,23 +481,120 @@ def gpu_name() -> str | None:
         return None
 
 
-def _add_nvidia_dll_dirs() -> None:
-    """把 pip nvidia wheel（cublas/cudnn/cudart）的 bin 目录加进 DLL 搜索路径。
+_nvidia_dll_handles = {}
+_WHISPER_DLLS = ("cublas64_12.dll", "cublasLt64_12.dll", "cudnn64_9.dll")
 
-    ctranslate2 的 GPU 初始化需要这些 DLL；源码模式从 .venv 找，打包模式
-    由 apply_gpu_runtime 把 DLL 放进 _internal（bootloader 已在搜索路径上）。
-    """
+
+def _add_nvidia_dll_dirs() -> None:
+    """注册当前进程的 Whisper 依赖。打包时 cuBLAS 可独立增补，不替换 _internal。"""
     sp = ROOT / ".venv" / "Lib" / "site-packages" / "nvidia"
-    for bin_dir in sorted(sp.glob("*")):
-        bin_dir = bin_dir / "bin"
-        if not bin_dir.is_dir():
+    for bin_dir in [*sorted(sp.glob("*/bin")), ROOT / "whisper-cuda"]:
+        if not bin_dir.is_dir() or bin_dir in _nvidia_dll_handles:
             continue
         try:
-            os.add_dll_directory(str(bin_dir))
+            # 句柄被回收时 Windows 会移除目录，首次编码才加载的 DLL 也需要它。
+            _nvidia_dll_handles[bin_dir] = os.add_dll_directory(str(bin_dir))
         except (OSError, AttributeError):
             pass
-        if str(bin_dir) not in os.environ.get("PATH", ""):
+        if str(bin_dir) not in os.environ.get("PATH", "").split(os.pathsep):
             os.environ["PATH"] = str(bin_dir) + os.pathsep + os.environ.get("PATH", "")
+
+
+class AudioDecodeError(RuntimeError):
+    """输入文件无法解码，与运行库或模型加载错误分开处理。"""
+
+
+class EngineError(RuntimeError):
+    """可直接显示的错误。原始异常仅保留在异常链，避免泄漏路径、热词或正文。"""
+
+    def __init__(self, stage: str, reason_code: str, reason: str):
+        self.stage = stage
+        self.reason_code = reason_code
+        self.reason = reason
+        label = "识别中断" if stage == "inference" else "模型加载失败"
+        super().__init__(f"{label}：{reason}")
+
+
+def _dll_failure(name: str) -> tuple[str, str]:
+    """只报告已知库名和相对检查位置。Windows 的错误 126 也可能是依赖缺失。"""
+    ct2 = sys.modules.get("ctranslate2")
+    dirs = [ROOT / "whisper-cuda", ROOT / "_internal" / "ctranslate2",
+            ROOT / "_internal", WHISPER_RUNTIME_DIR / "ctranslate2", ROOT,
+            *_nvidia_dll_handles]
+    if getattr(ct2, "__file__", None):
+        dirs.append(Path(ct2.__file__).parent)
+    def found(dll):
+        return any((d / dll).is_file() for d in dirs) or shutil.which(dll)
+
+    location = r"_internal\ctranslate2 或 runtime\ctranslate2" if name.startswith("cudnn") else "whisper-cuda"
+    if found(name):
+        check = ("未找到配套的 cublasLt64_12.dll" if name == "cublas64_12.dll"
+                 and not found("cublasLt64_12.dll") else "请核对依赖库、版本及位数")
+        return ("dll_dependency", f"找到 {name} 但加载失败。{check}，"
+                f"请用配套离线包检查 {location} 后重新检测。")
+    return ("dll_missing", f"未找到 {name}。请检查程序旁的 {location} 目录，"
+            "从配套离线包补齐运行库后重新检测。")
+
+
+def _failure_reason(exc: Exception, *, gpu=False) -> tuple[str, str]:
+    """诊断只采用白名单文案，第三方异常可能含完整路径、请求参数甚至模型输入。"""
+    if isinstance(exc, EngineError):
+        return exc.reason_code, exc.reason
+    text = str(exc).lower()
+    if isinstance(exc, AudioDecodeError):
+        return "audio_decode", "无法解码音频，请检查文件及 ffmpeg。"
+    if "translate" in text and "不支持" in text:
+        return "unsupported_task", "仅 Whisper 支持 translate 翻译任务。"
+    if isinstance(exc, PermissionError):
+        return "permission", "访问被拒绝，请检查模型和运行库目录的权限。"
+    if getattr(exc, "errno", None) == 28 or getattr(exc, "winerror", None) == 112:
+        return "disk_full", "磁盘空间不足，请清理空间后重试。"
+    if "下载失败" in text or isinstance(exc, (TimeoutError, urllib.error.URLError)):
+        return "download_failed", "下载未完成，请检查网络或离线补齐模型及运行库后重试。"
+    if ("out of memory" in text or "out_of_memory" in text
+            or "alloc_failed" in text or isinstance(exc, MemoryError)):
+        if gpu or any(s in text for s in ("cuda", "cublas", "cudnn", "gpu")):
+            # HTTP 入口仍通过此短语映射 503。
+            return "gpu_oom", "显存不足（out of memory），请释放显存或选用较小的模型。"
+        return "memory", "内存不足，请释放内存或选用较小的模型。"
+    for dll in _WHISPER_DLLS:
+        if dll.lower() in text:
+            return _dll_failure(dll)
+    if any(s in text for s in ("driver", "no cuda", "nvcuda.dll", "no device",
+                               "cuda is not", "not compiled with cuda")):
+        return "gpu_driver", "无法使用 CUDA，请检查 NVIDIA 显卡、驱动及运行库版本。"
+    if isinstance(exc, ImportError) or "dll" in text:
+        return "runtime", "运行库缺失或加载失败，请检查配套运行库的版本和完整性。"
+    if isinstance(exc, FileNotFoundError) or any(s in text for s in
+            ("模型文件", "model.bin", "model file", "no such file", "model not found")):
+        return "model_missing", "模型文件缺失或不完整，请补齐相应模型后重新加载。"
+    if gpu or "cuda" in text:
+        return "gpu_unavailable", "显卡加速异常，请检查驱动和 GPU 运行库，或选用 CPU。"
+    return "engine", "请检查模型和运行库，重新加载后重试。"
+
+
+def describe_error(exc: Exception, stage="load") -> str:
+    """适用于设备面板及离线诊断，不回显第三方错误中的私有内容。"""
+    if isinstance(exc, DownloadCancelled):
+        return "已取消"
+    if isinstance(exc, EngineError):
+        return str(exc)
+    if isinstance(exc, AudioDecodeError):
+        return _failure_reason(exc)[1]
+    return str(EngineError(stage, *_failure_reason(exc)))
+
+
+@contextmanager
+def _error_boundary(stage, provider="cpu", *, component=""):
+    try:
+        yield
+    except (EngineError, DownloadCancelled, AudioDecodeError):
+        raise
+    except Exception as exc:
+        code, reason = _failure_reason(exc, gpu=provider == "cuda")
+        if component:
+            reason = f"{component}异常，{reason}"
+        raise EngineError(stage, code, reason) from exc
 
 
 def _sherpa_cuda_ready(lib_dir: Path) -> bool:
@@ -428,11 +613,20 @@ def _file_ok(p: Path) -> bool:
     """模型文件是否完整。下载器用 .part + 原子改名保证落盘即完整，
     门槛只需排除极小的残缺文件（如 silero_vad.onnx 仅 0.6MB，
     用 10MB 门槛会误判不完整导致每次加载都重新下载，断网时加载直接失败）。"""
-    if not p.exists():
+    if not p.is_file():
         return False
     if p.suffix == ".onnx":
         return p.stat().st_size > 100 * 1024
-    return True
+    return p.stat().st_size > 0
+
+
+def _files_ready(directory, names):
+    return all(_file_ok(directory / f) for f in names)
+
+
+def _package_ready(entry: dict) -> bool:
+    d = MODEL_DIR / entry["dir"]
+    return _files_ready(d, entry["files"]) and not _install_active(d)
 
 
 def is_downloaded(engine: str, model_key: str) -> bool:
@@ -442,13 +636,28 @@ def is_downloaded(engine: str, model_key: str) -> bool:
     entry = ENGINES[engine]["models"].get(model_key)
     if not entry:
         return False
-    d = MODEL_DIR / entry["dir"]
-    return all(_file_ok(d / f) for f in entry["files"])
+    return _package_ready(entry)
 
 
 def _fw_is_downloaded(model_key: str) -> bool:
     d = _fw_model_dir(model_key)
-    return all(_file_ok(d / f) for f in _FW_REQUIRED_FILES)
+    return _files_ready(d, _FW_REQUIRED_FILES) and not _install_active(d)
+
+
+def missing_components(engine: str, model_key: str) -> list[str]:
+    """仅检查本地缺项，不加载模型、联网或创建目录。已有离线运行库包可就地解压。"""
+    missing = [] if is_downloaded(engine, model_key) else ["识别模型"]
+    if engine == "whisper":
+        if not (whisper_backend_available() or _runtime_ready()
+                or _file_ok(MODEL_DIR / WHISPER_RUNTIME_PACK_NAME)):
+            missing.append("Whisper 运行库")
+    else:
+        if not _has_vad():
+            missing.append("语音检测模型")
+        entry = ENGINES[engine]["models"].get(model_key, {})
+        if (engine == "paraformer" or entry.get("punct")) and not _has_punct():
+            missing.append("标点模型")
+    return missing
 
 
 # ---------- faster-whisper 模型（ctranslate2 格式，HF Systran 仓库） ----------
@@ -468,10 +677,13 @@ def _fw_model_dir(model_key: str) -> Path:
 def _fw_ensure_model(model_key: str, progress_cb=None, cancel_event=None) -> None:
     """下载 faster-whisper 模型（逐文件，required 缺一不可，optional 容忍 404）。"""
     d = _fw_model_dir(model_key)
-    if _fw_is_downloaded(model_key):
-        return
+    with _install_guard(d, lambda: _files_ready(d, _FW_REQUIRED_FILES), cancel_event) as install:
+        if install:
+            _download_whisper_model(d, model_key, progress_cb, cancel_event)
+
+
+def _download_whisper_model(d, model_key, progress_cb, cancel_event):
     repo = f"faster-whisper-{model_key}"
-    d.mkdir(parents=True, exist_ok=True)
     for fname in (*_FW_REQUIRED_FILES, *_FW_OPTIONAL_FILES):
         _check_cancel(cancel_event)
         dest = d / fname
@@ -496,18 +708,15 @@ def _fw_ensure_model(model_key: str, progress_cb=None, cancel_event=None) -> Non
 
 
 def _has_vad() -> bool:
-    return (MODEL_DIR / _VAD_ENTRY["dir"] / "silero_vad.onnx").exists()
+    return _package_ready(_VAD_ENTRY)
 
 
 def _has_punct() -> bool:
-    return (MODEL_DIR / _PUNCT_ENTRY["dir"] / "model.onnx").exists()
+    return _package_ready(_PUNCT_ENTRY)
 
 
 class DownloadCancelled(Exception):
-    """用户取消下载（GUI 进度框「取消下载」/ 停止按钮）。
-
-    下载链路在分块间隙检查 cancel_event（threading.Event），置位即抛出；
-    上层据此把"取消下载"与"加载失败"区分开（取消时连本次转写一起终止）。"""
+    """用户主动取消。下载、分块推理及说话人分离共用此异常，以兼容旧入口。"""
 
 
 def _check_cancel(cancel_event) -> None:
@@ -520,15 +729,21 @@ def _fetch_range(url: str, start: int, end: int, out_path: Path,
     """下载 [start, end] 字节区间到独立分片文件（多连接并行用）。"""
     _check_cancel(cancel_event)
     req = urllib.request.Request(
-        url, headers={"User-Agent": "OfflineASRSuite/1.0", "Range": f"bytes={start}-{end}"})
+        url, headers={"User-Agent": "OfflineASRSuite/2.0", "Range": f"bytes={start}-{end}"})
     with urllib.request.urlopen(req, timeout=120) as r, \
             open(out_path, "wb") as f:
+        # 部分镜像会忽略 Range 并返回整个文件，不能把 16 份模型拼起来。
+        if r.status != 206 or not r.headers.get("Content-Range", "").startswith(
+                f"bytes {start}-{end}/"):
+            raise OSError("服务器未返回请求的字节范围")
         while True:
             _check_cancel(cancel_event)  # 1MB 分块间隙响应取消
             chunk = r.read(1 << 20)
             if not chunk:
                 break
             f.write(chunk)
+        if f.tell() != end - start + 1:
+            raise OSError("下载分片长度不完整")
 
 
 def _download_file(url: str, dest: Path, progress_cb=None, cancel_event=None) -> None:
@@ -541,7 +756,7 @@ def _download_file(url: str, dest: Path, progress_cb=None, cancel_event=None) ->
     _check_cancel(cancel_event)
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_suffix(dest.suffix + ".part")
-    headers = {"User-Agent": "OfflineASRSuite/1.0"}
+    headers = {"User-Agent": "OfflineASRSuite/2.0"}
     total = 0
     try:
         req = urllib.request.Request(url, headers=headers)
@@ -549,10 +764,12 @@ def _download_file(url: str, dest: Path, progress_cb=None, cancel_event=None) ->
             total = int(r.headers.get("Content-Length") or 0)
     except Exception:
         total = 0
+    _check_cancel(cancel_event)
 
     if total > (64 << 20):
         try:
             _download_parallel(url, part, total, progress_cb, cancel_event)
+            _check_cancel(cancel_event)
             part.replace(dest)
             return
         except DownloadCancelled:
@@ -564,6 +781,7 @@ def _download_file(url: str, dest: Path, progress_cb=None, cancel_event=None) ->
     req = urllib.request.Request(url, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=60) as r:
+            expected = int(r.headers.get("Content-Length") or 0)
             done = 0
             with open(part, "wb") as f:
                 while True:
@@ -574,7 +792,10 @@ def _download_file(url: str, dest: Path, progress_cb=None, cancel_event=None) ->
                     f.write(chunk)
                     done += len(chunk)
                     if progress_cb:
-                        progress_cb(done, total)
+                        progress_cb(done, expected or total)
+            if not done or ((expected or total) and done != (expected or total)):
+                raise OSError("下载长度与响应不一致")
+            _check_cancel(cancel_event)
     except BaseException:
         part.unlink(missing_ok=True)
         raise
@@ -609,6 +830,7 @@ def _download_parallel(url: str, part: Path, total: int, progress_cb=None,
             list(ex.map(job, range(n_conn)))
         with open(part, "wb") as out:
             for i in range(n_conn):
+                _check_cancel(cancel_event)
                 with open(tmp / f"p{i}", "rb") as f:
                     shutil.copyfileobj(f, out, 1 << 20)
 
@@ -643,7 +865,8 @@ def _download_from_source(source: dict, entry: dict, progress_cb=None,
                 written = set()
                 # 按成员 basename 匹配，兼容打包目录层级差异；
                 # 多个成员名可映射到同一目标文件（如 fp32/int8 二选一）
-                for m in tf.getmembers():
+                for m in tf:
+                    _check_cancel(cancel_event)
                     if not m.isfile():
                         continue
                     base = Path(m.name).name
@@ -664,15 +887,12 @@ def _download_from_source(source: dict, entry: dict, progress_cb=None,
                         dest = d / dest_dir_root / rel
                         if not dest.resolve().is_relative_to((d / dest_dir_root).resolve()):
                             continue  # 防路径穿越
-                        dest.parent.mkdir(parents=True, exist_ok=True)
-                        with tf.extractfile(m) as src, open(dest, "wb") as out:
-                            shutil.copyfileobj(src, out)
+                        _extract_member(tf, m, dest, cancel_event)
                         continue
                     if base in members:
                         dest_name = members[base]
                         if dest_name not in written:
-                            with tf.extractfile(m) as src, open(d / dest_name, "wb") as out:
-                                shutil.copyfileobj(src, out)
+                            _extract_member(tf, m, d / dest_name, cancel_event)
                             written.add(dest_name)
                 missing = set(members.values()) - written
                 if missing:
@@ -688,8 +908,12 @@ def _download_from_source(source: dict, entry: dict, progress_cb=None,
 
 def _ensure_package(entry: dict, progress_cb=None, cancel_event=None) -> None:
     d = MODEL_DIR / entry["dir"]
-    if all(_file_ok(d / f) for f in entry["files"]):
-        return
+    with _install_guard(d, lambda: _files_ready(d, entry["files"]), cancel_event) as install:
+        if install:
+            _download_package(d, entry, progress_cb, cancel_event)
+
+
+def _download_package(d, entry, progress_cb, cancel_event):
     # 下载可能耗时数分钟（GB 级 tar 包），必须让用户知道卡住的原因；
     # 进度条本体只报字节数，看不出在下载哪个模型
     print(f"[asr_engine] 模型缺失，开始下载补齐: {entry['dir']} "
@@ -700,6 +924,9 @@ def _ensure_package(entry: dict, progress_cb=None, cancel_event=None) -> None:
         try:
             _download_from_source(source, entry, progress_cb,
                                   cancel_event=cancel_event)
+            missing = [f for f in entry["files"] if not _file_ok(d / f)]
+            if missing:
+                raise RuntimeError(f"模型文件缺失或不完整: {', '.join(missing)}")
             return
         except DownloadCancelled:
             raise  # 取消不换源重试
@@ -725,7 +952,51 @@ def ensure_downloaded(engine: str, model_key: str, progress_cb=None,
         _ensure_package(_PUNCT_ENTRY, progress_cb, cancel_event)
 
 
-class WhisperEngine:
+class _DeviceState:
+    """状态随实例生存，读取时给出快照，避免后台线程改写已经入队的事件。"""
+
+    _verified = False
+    _reason = ("", "")
+
+    @property
+    def device_info(self) -> dict:
+        return dict(requested=self._requested, actual=self.provider,
+                    stage="verified" if self._verified else "loaded",
+                    reason_code=self._reason[0], reason=self._reason[1],
+                    compute_type=getattr(self, "compute_type", ""))
+
+
+class _AudioProgress:
+    """报告已识别音频位置，单位为秒。生成器完全消费前不报 100%。"""
+
+    def __init__(self, samples, callback, cancel_event):
+        self.total = samples.size / 16000.0
+        self.callback = callback
+        self.cancel_event = cancel_event
+        self._last = self._next = 0
+        if callback and self.total:
+            callback(0., self.total)
+        _check_cancel(cancel_event)
+
+    def advance(self, seconds):
+        _check_cancel(self.cancel_event)
+        if not self.callback or not self._last < seconds < self.total:
+            return
+        now = time.monotonic()
+        if now >= self._next:
+            self._last = seconds
+            self._next = now + .12
+            self.callback(seconds, self.total)
+            _check_cancel(self.cancel_event)
+
+    def finish(self):
+        _check_cancel(self.cancel_event)
+        if self.callback and self.total:
+            self.callback(self.total, self.total)
+            _check_cancel(self.cancel_event)
+
+
+class WhisperEngine(_DeviceState):
     """faster-whisper（ctranslate2）后端包装，对外保持 whisper 行为。
 
     与 openai-whisper 的差异都在这里消化：fp16 换成 compute_type、
@@ -735,18 +1006,23 @@ class WhisperEngine:
 
     engine = "whisper"
 
-    def __init__(self, model, device: str, compute_type: str):
+    def __init__(self, model, device: str, compute_type: str, *, requested=None, reason=("", "")):
         self.model = model  # faster_whisper.WhisperModel
         self.provider = device  # 实际生效设备（请求 cuda 失败会回退 cpu）
         self.compute_type = compute_type
+        self._requested = requested or device
+        self._reason = reason
 
     def transcribe(self, audio, language=None, initial_prompt=None, task="transcribe",
-                   want_timestamps=True, fast=False):
-        import faster_whisper  # noqa: F401  确认栈可用（load 已保证）
+                   want_timestamps=True, fast=False, progress_cb=None, cancel_event=None):
+        _check_cancel(cancel_event)
         if isinstance(audio, np.ndarray):
             samples = audio
         else:
-            samples = _decode_audio(audio)  # ffmpeg 直解，不经 PyAV
+            samples = _decode_audio(audio, cancel_event=cancel_event)  # ffmpeg 直解，不经 PyAV
+        if not samples.size:
+            raise AudioDecodeError("音频解码后无数据，请检查文件是否损坏")
+        progress = _AudioProgress(samples, progress_cb, cancel_event)
         kwargs = dict(
             language=language or None,
             task=task,
@@ -758,9 +1034,17 @@ class WhisperEngine:
         )
         if initial_prompt:
             kwargs["initial_prompt"] = initial_prompt
-        segments_iter, info = self.model.transcribe(samples, **kwargs)
-        segments = [{"start": float(s.start), "end": float(s.end),
-                     "text": (s.text or "").strip()} for s in segments_iter]
+        # 实际的 GPU 编码也可能在消费生成器时才发生。中途失败不能静默重跑。
+        with _error_boundary("inference", self.provider):
+            segments_iter, info = self.model.transcribe(samples, **kwargs)
+            _check_cancel(cancel_event)
+            segments = []
+            for s in segments_iter:
+                segments.append({"start": float(s.start), "end": float(s.end),
+                                 "text": (s.text or "").strip()})
+                progress.advance(float(s.end))
+        self._verified = True
+        progress.finish()
         return {"text": _join_texts(s["text"] for s in segments),
                 "segments": segments,
                 "language": getattr(info, "language", None) or language or "zh"}
@@ -776,8 +1060,19 @@ def _direct_decode_limit(engine: str) -> float:
     return 15.0 if engine == "qwen3" else 30.0
 
 
-class SherpaEngine:
-    """sherpa-onnx 离线引擎（SenseVoice / Paraformer）的统一转写管线。"""
+def _qwen_threads() -> int:
+    """本机 2/4/6/8 线程对照，6 线程收益最好。小机器留出录音和 UI 余量。"""
+    cpus = os.cpu_count() or 2
+    default = min(6, max(1, cpus // 2))
+    try:
+        override = int(os.environ.get("ASR_QWEN_THREADS", "0"))
+    except ValueError:
+        return default
+    return min(override, cpus) if override > 0 else default
+
+
+class SherpaEngine(_DeviceState):
+    """sherpa-onnx 离线引擎（SenseVoice / Paraformer / Qwen3）的统一转写管线。"""
 
     # SenseVoice 支持的语言码（其余语言一律回退自动检测）
     _SV_LANGS = {"zh", "en", "ja", "ko", "yue"}
@@ -791,27 +1086,26 @@ class SherpaEngine:
         self.language = language  # 当前识别器构造时使用的语言码（"" = 自动）
         self.hotwords = ""  # Qwen3-ASR：当前识别器构造时使用的热词（逗号分隔）
         self.provider = provider  # 实际生效的执行后端（请求 cuda 失败会回退 "cpu"）
+        self._requested = provider
 
     def _rebuild_for_language(self, language) -> None:
         """SenseVoice 的 language 是构造参数：请求语言变化时重建识别器（约几秒）。"""
         target = language if language in self._SV_LANGS else ""
         if target == self.language or self.factory is None:
             return
-        try:
-            self.recognizer = self.factory(target)
-            self.language = target
-        except Exception:  # 重建失败沿用现有识别器（自动检测）
-            pass
+        # 语言重建失败不能继续用上一个请求的语言。
+        self.recognizer = self.factory(target)
+        self.language = target
+        self._verified = False
 
     def _rebuild_for_hotwords(self, hotwords: str) -> None:
         """Qwen3-ASR 的热词是构造参数：提示词内容变化时重建识别器。"""
         if self.engine != "qwen3" or self.factory is None or hotwords == self.hotwords:
             return
-        try:
-            self.recognizer = self.factory(hotwords)
-            self.hotwords = hotwords
-        except Exception:
-            pass
+        # 失败时不能把上一条请求的热词用于本次转写。
+        self.recognizer = self.factory(hotwords)
+        self.hotwords = hotwords
+        self._verified = False
 
     def _lang_name(self, language) -> str | None:
         """语言码 → 每流 set_option 用的名字；仅 Qwen3 支持（英文全名），其余 None。"""
@@ -873,12 +1167,16 @@ class SherpaEngine:
         return segs or None
 
     def _decode_chunk(self, chunk, start_sample: int, group: bool, out: list,
-                      lang_name: str | None = None):
+                      lang_name: str | None = None, prefetch=None):
         chunk = np.asarray(chunk, dtype=np.float32)  # VAD 段的 samples 可能是 list
         if chunk.size == 0:
             return
-        result = self._decode_stream(chunk, lang_name)
-        text = (result.text or "").strip()
+        text = None
+        if prefetch is not None and self.engine == "qwen3" and not group:
+            text = prefetch.lookup(self.recognizer, lang_name, start_sample, chunk)
+        if text is None:
+            result = self._decode_stream(chunk, lang_name)
+            text = (result.text or "").strip()
         if not text:
             return
         offset = start_sample / 16000.0
@@ -893,16 +1191,15 @@ class SherpaEngine:
         out.append({"start": round(offset, 3), "end": round(end, 3), "text": text})
 
     def _recognize(self, samples: np.ndarray, want_timestamps: bool,
-                   lang_name: str | None = None):
+                   lang_name: str | None = None, prefetch=None, progress=None):
         """返回 (segments, lang)。短音频单次解码，长音频经 VAD 分段。"""
-        import sherpa_onnx
-
         duration = samples.size / 16000.0
         lang = ""
         if not want_timestamps and duration <= _direct_decode_limit(self.engine):
             # 语音输入档：整段直接解码，免 VAD 开销与块边界强断句
             # （Qwen3 上限 15s，受 KV cache 预算约束，见 _direct_decode_limit）
             result = self._decode_stream(samples, lang_name)
+            self._verified = True
             lang = getattr(result, "lang", "") or ""
             text = (result.text or "").strip()
             if self.punct is not None and text:
@@ -912,6 +1209,22 @@ class SherpaEngine:
                 segs.append({"start": 0.0, "end": round(duration, 3), "text": text})
             return segs, lang
 
+        vad = self._new_vad(want_timestamps)
+        segments: list = []
+        group = (want_timestamps and self.engine == "sensevoice"
+                 and self.punct is None)
+        stop = progress.cancel_event if progress else None
+        for start, chunk in _vad_chunks(vad, samples, final=True, cancel_event=stop):
+            _check_cancel(stop)
+            self._decode_chunk(chunk, start, group, segments, lang_name, prefetch)
+            if chunk.size:
+                self._verified = True
+            if progress:
+                progress.advance((start + chunk.size) / 16000.0)
+        return segments, lang
+
+    def _new_vad(self, want_timestamps: bool):
+        import sherpa_onnx
         vad_cfg = sherpa_onnx.VadModelConfig(
             silero_vad=sherpa_onnx.SileroVadModelConfig(
                 model=str(MODEL_DIR / _VAD_ENTRY["dir"] / "silero_vad.onnx"),
@@ -924,50 +1237,124 @@ class SherpaEngine:
                 # Qwen3 的 LLM 解码器有 KV cache 上限，块长留出输出预算
                 max_speech_duration=15.0 if self.engine == "qwen3" else 20.0),
             sample_rate=16000)
-        vad = sherpa_onnx.VoiceActivityDetector(vad_cfg, buffer_size_in_seconds=120)
-
-        segments: list = []
-        window = 512
-        # token 级子句聚合仅适用于自带标点的 SenseVoice（tokens 里有句末标点）；
-        # 无内嵌标点的变体（外挂标点）走分块路径，与 Paraformer 一致
-        group = (want_timestamps and self.engine == "sensevoice"
-                 and self.punct is None)
-        for i in range(0, samples.size, window):
-            vad.accept_waveform(samples[i:i + window])
-            while not vad.empty():
-                front = vad.front
-                self._decode_chunk(front.samples, front.start, group, segments,
-                                   lang_name)
-                vad.pop()
-        vad.flush()
-        while not vad.empty():
-            front = vad.front
-            self._decode_chunk(front.samples, front.start, group, segments,
-                               lang_name)
-            vad.pop()
-        return segments, lang
+        return sherpa_onnx.VoiceActivityDetector(vad_cfg, buffer_size_in_seconds=120)
 
     # ---------- 对外接口 ----------
 
     def transcribe(self, audio, language=None, initial_prompt=None, task="transcribe",
-                   want_timestamps=True, fast=False):
+                   want_timestamps=True, fast=False, prefetch=None, progress_cb=None,
+                   cancel_event=None):
+        _check_cancel(cancel_event)
         if task != "transcribe":
-            raise RuntimeError("当前引擎不支持 translate 任务（仅 Whisper 支持）")
+            raise EngineError("inference", "unsupported_task", "仅 Whisper 支持 translate 翻译任务。")
         lang_name = self._lang_name(language or "")
-        if self.engine == "qwen3":
-            # 提示词框 → 逗号分隔热词（Qwen3 的 context 引导能力）
-            self._rebuild_for_hotwords(_sanitize_hotwords(initial_prompt or ""))
-        else:
-            self._rebuild_for_language(language or "")
-        samples = audio if isinstance(audio, np.ndarray) else _decode_audio(audio)
+        with _error_boundary("load", self.provider):
+            if self.engine == "qwen3":
+                self._rebuild_for_hotwords(_sanitize_hotwords(initial_prompt or ""))
+            else:
+                self._rebuild_for_language(language or "")
+        samples = (audio if isinstance(audio, np.ndarray)
+                   else _decode_audio(audio, cancel_event=cancel_event))
         if samples.size == 0:
-            raise RuntimeError("音频解码后无数据，请检查文件是否损坏")
-        segments, detected = self._recognize(samples, want_timestamps, lang_name)
+            raise AudioDecodeError("音频解码后无数据，请检查文件是否损坏")
+        progress = _AudioProgress(samples, progress_cb, cancel_event)
+        with _error_boundary("inference", self.provider):
+            segments, detected = self._recognize(samples, want_timestamps, lang_name,
+                                                 prefetch, progress)
+        progress.finish()
+        if self.engine == "qwen3":
+            # 输出侧护栏：截断解码器漂移（EOS 后幻觉续写），空段丢弃
+            segments = [{"start": s["start"], "end": s["end"],
+                         "text": t}
+                        for s in segments
+                        if (t := _strip_generated_special_tokens(s["text"]))]
         full_text = _join_texts(s["text"] for s in segments)
         # 检测语言优先（SenseVoice 提供 lang），否则沿用请求里的 language
         return {"text": full_text,
                 "segments": segments,
                 "language": detected or language or "zh"}
+
+
+def _vad_chunks(vad, samples, *, final, cancel_event=None):
+    """仅在完整录音末尾 flush，录音中的最后半句不提前断开。"""
+    def ready():
+        while not vad.empty():
+            front = vad.front
+            yield front.start, np.asarray(front.samples, dtype=np.float32)
+            vad.pop()
+
+    for i in range(0, samples.size, 512):
+        if cancel_event is not None and i % 16384 == 0:
+            _check_cancel(cancel_event)  # 长静音也能取消
+        vad.accept_waveform(samples[i:i + 512])
+        if not vad.empty():
+            yield from ready()
+    if final:
+        vad.flush()
+        yield from ready()
+
+
+class QwenVoicePrefetch:
+    """单次口述期间预识别 VAD 已结束的段。结果仅在本次录音内存中保留。"""
+
+    def __init__(self, model: SherpaEngine, language, frames, preprocess=None):
+        self.recognizer = model.recognizer
+        self.lang = model._lang_name(language)
+        self._stop = threading.Event()
+        self._ready = {}
+        self.hits = 0
+        self.thread = threading.Thread(target=self._run, args=(model, frames, preprocess),
+                                       daemon=True, name="QwenVoicePrefetch")
+        self.thread.start()
+
+    def _run(self, model, frames, preprocess):
+        try:
+            # 短句直接走原有整段路径，不加载 VAD。frames 由录音线程只追加不修改。
+            if self._stop.wait(_direct_decode_limit("qwen3")):
+                return
+            vad = model._new_vad(False)
+            consumed = 0
+            pending = np.empty(0, dtype=np.float32)
+            while not self._stop.is_set():
+                batch = frames[consumed:]
+                if batch:
+                    consumed += len(batch)
+                    data = np.concatenate((pending, np.concatenate(batch)[:, 0]))
+                    end = data.size // 512 * 512
+                    pending = data[end:].copy()
+                    for start, chunk in _vad_chunks(vad, data[:end], final=False):
+                        if self._stop.is_set():
+                            return
+                        if preprocess is not None:
+                            # 已知停顿压缩会改变本段时，避免做一次注定无效的推理。
+                            pcm = np.concatenate(frames[:consumed])[:, 0]
+                            prepared = preprocess(pcm)
+                            if not np.array_equal(prepared[start:start + chunk.size], chunk):
+                                continue
+                        if self._stop.is_set():
+                            return
+                        result = model._decode_stream(chunk, self.lang)
+                        self._ready[start] = (chunk, (result.text or "").strip())
+                self._stop.wait(0.25)
+        except Exception as exc:
+            # 最终仍会完整分段，未预识别的部分走正常路径。
+            print(f"[qwen3] 预识别中止，停录后正常识别 ({type(exc).__name__})")
+
+    def stop(self):
+        self._stop.set()
+
+    def join(self):
+        self.stop()
+        self.thread.join()
+
+    def lookup(self, recognizer, lang, start, chunk):
+        # 停顿压缩可能改变分段，即使起点相同也必须核对全部样本。
+        entry = self._ready.get(start)
+        if (recognizer is self.recognizer and lang == self.lang
+                and entry is not None and np.array_equal(entry[0], chunk)):
+            self.hits += 1
+            return entry[1]
+        return None
 
 
 def _join_texts(texts) -> str:
@@ -984,6 +1371,22 @@ def _join_texts(texts) -> str:
     return out.strip()
 
 
+# Qwen3 的特殊标记（tokenizer decode 会把它们混进纯文本输出）
+_QWEN_SPECIAL_TOKEN_RE = re.compile(r"<\|[^|>\s]{2,32}\|>")
+
+
+def _strip_generated_special_tokens(text: str) -> str:
+    """截断 Qwen3 解码器漂移产生的幻觉文本（输出侧护栏）。
+
+    sherpa-onnx 的 qwen3 解码在 EOS 处不稳定：模型明明生成了 <|endoftext|>，
+    却被当普通 token decode 进输出且不停止生成，EOS 之后是"百科/对话续写"
+    幻觉（2026-12-08 实证：4.4s 语音"买高了还要退"后接 Human Rights Watch
+    百科段，同音频两次幻觉内容不同=概率性漂移）。特殊标记不可能出现在真实
+    语音里 → 标记及之后内容零误杀截断，标记前是正常转写。"""
+    m = _QWEN_SPECIAL_TOKEN_RE.search(text)
+    return text[:m.start()].rstrip() if m else text
+
+
 def _find_ffmpeg() -> str | None:
     p = shutil.which("ffmpeg")
     if p:
@@ -995,18 +1398,43 @@ def _find_ffmpeg() -> str | None:
         return None
 
 
-def _decode_audio(path) -> np.ndarray:
-    """任意音/视频文件 → 16kHz 单声道 float32（ffmpeg 子进程）。"""
+def _decode_audio(path, *, cancel_event=None, limit_seconds=0) -> np.ndarray:
+    """任意音/视频文件 → 16kHz 单声道 float32。取消时仅终止本次解码子进程。"""
+    _check_cancel(cancel_event)
     ff = _find_ffmpeg()
     if not ff:
-        raise RuntimeError("未找到 ffmpeg，无法解码音频文件")
-    proc = subprocess.run(
-        [ff, "-v", "error", "-i", str(path), "-ac", "1", "-ar", "16000", "-f", "s16le", "-"],
-        capture_output=True)
+        raise AudioDecodeError("未找到 ffmpeg，无法解码音频文件")
+    args = [ff, "-nostdin", "-v", "error", "-i", str(path)]
+    if limit_seconds > 0:
+        args += ["-t", str(float(limit_seconds))]
+    args += ["-ac", "1", "-ar", "16000", "-f", "s16le", "-"]
+    try:
+        with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as proc:
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    if proc.poll() is None:
+                        proc.kill()
+                    proc.communicate()
+                    raise DownloadCancelled()
+                try:
+                    data, error = proc.communicate(timeout=.2 if cancel_event is not None else None)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+    except OSError as exc:
+        raise AudioDecodeError("无法运行 ffmpeg，请检查解码组件及权限。") from exc
+    _check_cancel(cancel_event)
     if proc.returncode != 0:
-        err = proc.stderr.decode(errors="replace")[-300:]
-        raise RuntimeError(f"ffmpeg 解码失败: {err}")
-    return np.frombuffer(proc.stdout, dtype=np.int16).astype(np.float32) / 32768.0
+        # 原始 stderr 可能含用户文件名或媒体元数据。
+        if b"does not contain any stream" in error:
+            raise AudioDecodeError("未找到音轨，请选择包含音频的文件。")
+        raise AudioDecodeError("ffmpeg 解码失败，请确认文件可读且格式受支持。")
+    if not data:
+        raise AudioDecodeError("音频解码后无数据，请检查文件是否损坏")
+    pcm = np.frombuffer(data, dtype=np.int16).astype(np.float32)
+    pcm /= 32768.0  # 避免长课音频额外驻留一份 float32 副本
+    return pcm
 
 
 def _load_punctuator():
@@ -1020,11 +1448,12 @@ def _load_punctuator():
 
 
 def load(engine: str, model_key: str, device: str = "cpu", progress_cb=None,
-         cancel_event=None):
+         cancel_event=None, initial_prompt=None, *, allow_download=True):
     """加载引擎模型；sherpa 系模型缺失时先自动下载（进度经 progress_cb 回报）。
 
     cancel_event（threading.Event）置位时下载中止并抛 DownloadCancelled，
-    GUI 进度框的「取消下载」经此实现"取消下载 = 连本次转写一起终止"。
+    allow_download=False 时仅用已有本地文件，缺项直接报错。返回模型上的
+    device_info 为当前快照，验证阶段应在首次推理完成后重新取值。
 
     ⚠️ sherpa 系的 device="cuda" 是实验通道（apply_gpu_runtime.py 叠加官方
     CUDA 运行库后可用）：实测 ORT 1.28 的 CUDA EP 对这三个模型有正确性/性能
@@ -1034,48 +1463,76 @@ def load(engine: str, model_key: str, device: str = "cpu", progress_cb=None,
     """
     if engine not in ENGINES:
         raise ValueError(f"未知引擎: {engine}")
-    if engine == "whisper":
-        if not whisper_backend_available():
-            ensure_whisper_runtime(progress_cb, cancel_event)  # 轻量版：按需下载推理栈
-        ensure_downloaded(engine, model_key, progress_cb, cancel_event)
-        import ctranslate2
-        import faster_whisper
+    _check_cancel(cancel_event)
+    with _error_boundary("load"):
+        if not allow_download:
+            missing = missing_components(engine, model_key)
+            if missing:
+                raise EngineError("load", "model_missing",
+                                  "缺少" + "、".join(missing) + "，请补齐后重新加载。")
+            if engine == "whisper" and not whisper_backend_available():
+                ensure_whisper_runtime(progress_cb, cancel_event, allow_download=False)
+        else:
+            ensure_downloaded(engine, model_key, progress_cb, cancel_event)
+        _check_cancel(cancel_event)
+        if engine == "whisper":
+            model = _load_whisper(model_key, device, cancel_event)
+        else:
+            model = _load_sherpa(engine, model_key, device, initial_prompt)
+        _check_cancel(cancel_event)
+        return model
 
-        compute_type, provider = "int8", "cpu"
-        if device == "cuda":
-            try:
-                _add_nvidia_dll_dirs()  # cuDNN/cuBLAS（pip nvidia wheel）
-                supported = ctranslate2.get_supported_compute_types("cuda")
-                # ⚠️ 驱动层查询通过 ≠ GPU 真可用：cuBLAS/cuDNN 用户态 DLL 到
-                # 首次编码才加载，缺失会拖到转写时炸 RuntimeError（那时已无法
-                # 回退 CPU）。2026-11-29 AI 包实证：冻结包没有 .venv 的 nvidia
-                # wheels，load 报 cuda OK、转写报 cublas64_12.dll not found。
-                # 先试加载，缺了就地回退 CPU；打包版要 GPU 把 nvidia wheels 的
-                # cublas/cudnn bin DLL 复制进 _internal（见 CLAUDE.md）。
-                import ctypes
-                for _dll in ("cublas64_12.dll", "cublasLt64_12.dll",
-                             "cudnn64_9.dll"):
-                    ctypes.WinDLL(_dll)
-                compute_type = ("int8_float16"
-                                if "int8_float16" in supported else "float16")
-                provider = "cuda"
-            except Exception as e:
-                print(f"[asr_engine] Whisper GPU 不可用，回退 CPU（{e}）")
+
+def _load_whisper(model_key, device, cancel_event):
+    if device == "cuda":
+        _add_nvidia_dll_dirs()
+    import ctranslate2
+    import faster_whisper
+
+    def build(provider, compute_type):
+        return faster_whisper.WhisperModel(
+            str(_fw_model_dir(model_key)), device=provider,
+            compute_type=compute_type, cpu_threads=4)
+
+    reason = ("", "")
+    if device == "cuda":
         try:
-            model = faster_whisper.WhisperModel(
-                str(_fw_model_dir(model_key)), device=provider,
-                compute_type=compute_type, cpu_threads=4)
-        except Exception as e:
-            if provider != "cuda":
-                raise
-            print(f"[asr_engine] Whisper GPU 初始化失败，回退 CPU（{e}）")
-            model = faster_whisper.WhisperModel(
-                str(_fw_model_dir(model_key)), device="cpu",
-                compute_type="int8", cpu_threads=4)
-            provider = "cpu"
-        return WhisperEngine(model, provider, compute_type)
+            supported = ctranslate2.get_supported_compute_types("cuda")
+            # 驱动查询无法验证首次编码才会加载的用户态库。仅探测，不安装。
+            import ctypes
+            for dll in _WHISPER_DLLS:
+                try:
+                    ctypes.WinDLL(dll)
+                except (OSError, AttributeError) as exc:
+                    raise EngineError("load", *_dll_failure(dll)) from exc
+            compute = "int8_float16" if "int8_float16" in supported else "float16"
+            _check_cancel(cancel_event)
+            model = build("cuda", compute)
+            if getattr(getattr(model, "model", None), "device", None) == "cpu":
+                reason = ("gpu_unavailable", "推理后端未能启用显卡，请检查 GPU 运行库。")
+                del model
+            else:
+                return WhisperEngine(model, "cuda", compute)
+        except DownloadCancelled:
+            raise
+        except Exception as exc:
+            reason = _failure_reason(exc, gpu=True)
 
-    ensure_downloaded(engine, model_key, progress_cb, cancel_event)
+    _check_cancel(cancel_event)
+    try:
+        model = build("cpu", "int8")
+    except Exception as exc:
+        if not reason[0] or isinstance(exc, DownloadCancelled):
+            raise
+        code, cause = _failure_reason(exc)
+        raise EngineError("load", code,
+                          f"GPU 启动失败，{reason[1]} CPU 也无法启动，{cause}") from exc
+    if reason[0]:
+        print(f"[asr_engine] Whisper GPU 不可用，已改用 CPU（{reason[0]}：{reason[1]}）")
+    return WhisperEngine(model, "cpu", "int8", requested=device, reason=reason)
+
+
+def _load_sherpa(engine, model_key, device, initial_prompt):
     import sherpa_onnx
 
     entry = ENGINES[engine]["models"][model_key]
@@ -1096,26 +1553,36 @@ def load(engine: str, model_key: str, device: str = "cpu", progress_cb=None,
             pass
         if str(lib_dir) not in os.environ.get("PATH", ""):
             os.environ["PATH"] = str(lib_dir) + os.pathsep + os.environ.get("PATH", "")
-    if device == "cuda" and has_cuda_driver() and _sherpa_cuda_ready(lib_dir):
-        provider = "cuda"
-    else:
-        provider = "cpu"
-        if device == "cuda":
-            print("[asr_engine] CUDA 运行库未叠加或依赖不齐，使用 CPU"
-                  "（见 README「GPU 加速」/ apply_gpu_runtime.py）")
+    provider, reason = "cpu", ("", "")
+    if device == "cuda":
+        if not has_cuda_driver():
+            reason = ("gpu_driver", "无法使用 NVIDIA 驱动，建议此引擎按默认设置使用 CPU。")
+        elif not _sherpa_cuda_ready(lib_dir):
+            reason = ("dll_missing", "缺少实验版 CUDA 运行库或其依赖，建议此引擎按默认设置使用 CPU。")
+        else:
+            provider = "cuda"
 
     def _create(make_once):
         """按 provider 创建识别器；请求 CUDA 但运行时不可用（缺 CUDA 版
         onnxruntime / cuDNN 等）时回退 CPU。"""
-        nonlocal provider
+        nonlocal provider, reason
         try:
             return make_once(provider)
-        except Exception as e:
+        except DownloadCancelled:
+            raise
+        except Exception as exc:
             if provider != "cuda":
                 raise
-            print(f"[asr_engine] CUDA provider 不可用，回退 CPU（{e}）")
+            reason = _failure_reason(exc, gpu=True)
             provider = "cpu"
             return make_once("cpu")
+
+    def _wrap(rec, **kwargs):
+        model = SherpaEngine(rec, engine, provider=provider, **kwargs)
+        model._requested, model._reason = device, reason
+        if reason[0]:
+            print(f"[asr_engine] {engine} 已改用 CPU（{reason[0]}：{reason[1]}）")
+        return model
 
     if engine == "sensevoice":
         def factory(lang: str, prov: str | None = None):
@@ -1129,21 +1596,20 @@ def load(engine: str, model_key: str, device: str = "cpu", progress_cb=None,
         punct = None
         if entry.get("punct") and _has_punct():  # 无内嵌标点的变体走外挂标点
             punct = _load_punctuator()
-        return SherpaEngine(rec, engine, punct=punct, factory=factory,
-                            language="", provider=provider)
+        return _wrap(rec, punct=punct, factory=factory, language="")
     if engine == "paraformer":
         rec = _create(lambda p: sherpa_onnx.OfflineRecognizer.from_paraformer(
             paraformer=str(d / "model.int8.onnx"), tokens=str(d / "tokens.txt"),
             num_threads=2, provider=p))
         punct = _load_punctuator() if _has_punct() else None
-        return SherpaEngine(rec, engine, punct=punct, provider=provider)
+        return _wrap(rec, punct=punct)
     if engine == "qwen3":
         # 护栏：模型文件不完整（如历史版本下载器的目录提取 bug）时，
-        # ct2 的 C++ 层对缺失文件是硬崩而非 Python 异常——必须提前拦截
-        if not (d / "tokenizer" / "vocab.json").exists():
-            raise RuntimeError(
-                "Qwen3-ASR 模型文件不完整（缺少 tokenizer），请删除 "
-                f"{d} 后重新下载")
+        # 进入原生层前验证模型和 tokenizer（缺文件可能直接崩溃）。
+        missing = [f for f in entry["files"] if not _file_ok(d / f)]
+        if missing:
+            raise RuntimeError(f"Qwen3-ASR 模型文件不完整: {', '.join(missing)}")
+        threads = _qwen_threads()
         def factory(hotwords: str, prov: str | None = None):
             # max_total_len/max_new_tokens 放宽默认值：VAD 块长 15 秒，
             # 中文密集语音约需百余输出 token，给 KV cache 留足预算
@@ -1152,10 +1618,15 @@ def load(engine: str, model_key: str, device: str = "cpu", progress_cb=None,
                 encoder=str(d / "encoder.int8.onnx"),
                 decoder=str(d / "decoder.int8.onnx"),
                 tokenizer=str(d / "tokenizer"),
-                num_threads=2, provider=prov or provider,
+                num_threads=threads, provider=prov or provider,
                 max_total_len=1024, max_new_tokens=256,
                 hotwords=hotwords)
 
-        rec = _create(lambda p: factory("", p))
-        return SherpaEngine(rec, engine, factory=factory, provider=provider)
+        # 首次已知热词时直接构建，避免首句再加载一次完整模型。
+        hotwords = _sanitize_hotwords(initial_prompt or "")
+        rec = _create(lambda p: factory(hotwords, p))
+        model = _wrap(rec, factory=factory)
+        model.hotwords = hotwords
+        print(f"[qwen3] provider={provider}, threads={threads}")
+        return model
     raise ValueError(f"未知引擎: {engine}")

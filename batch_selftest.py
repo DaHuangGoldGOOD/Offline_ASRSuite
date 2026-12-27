@@ -61,11 +61,17 @@ def _exercise(gui, audio, tmp, expect_fallback):
                 raise RuntimeError("批量端启动时意外加载模型后端或输入模块")
         app._start()
         started = time.monotonic()
+        last_tick, max_gap = started, 0.
         while app.worker is not None:
             if time.monotonic() - started > 180:
                 app.cancel_event.set()
                 raise TimeoutError("队列自检超时")
             pump(.03)
+            now = time.monotonic()
+            if app.files[0].get("split_began") is not None:
+                max_gap = max(max_gap, now - last_tick)
+            last_tick = now
+        print(f"[batch-check] split_ui_max_gap={max_gap:.3f}s", flush=True)
         pump(.2)
         row = app.files[0]
         paths = {Path(p).suffix: Path(p) for p in row["outputs"]}

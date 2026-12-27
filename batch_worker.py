@@ -7,6 +7,7 @@ from pathlib import Path
 
 import asr_engine as ae
 import diarize
+from split_process import run_isolated
 from batch_export import Recovery, preview, retry_write
 
 
@@ -96,7 +97,7 @@ def _file(worker, st, idx, path, cancel, meta, requested):
         if st.get("diarize"):
             result, detected = diarize.transcribe_with_speakers(
                 model, audio, options, num_speakers=st.get("diarize_speakers") or None,
-                chunk_progress=split, cancel_event=cancel)
+                chunk_progress=split, cancel_event=cancel, split_runner=run_isolated)
             meta["detected"] = detected
         else:
             result = model.transcribe(audio, **options)

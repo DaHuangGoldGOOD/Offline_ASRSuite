@@ -2,7 +2,7 @@
 
 基于 sherpa-onnx 2.0.1 自带的离线 diarization 管线（零 torch、纯 CPU）：
 pyannote segmentation 3.0（逐帧说话人活动检测，含重叠语音）→ CAM++ 声纹提取
-→ FastClustering 谱聚类归并 → [{start, end, speaker}] 说话人时间片。
+→ FastClustering 初步聚类 → 按独立发言复核同一文件内的声纹 → 说话人时间片。
 
 作为可与 ASR 独立运行的处理步骤，引擎无关（Whisper/SenseVoice/Paraformer/
 Qwen3 通用）：只消费解码后的 16kHz float32 音频，不消费识别文本。两个专用
@@ -13,7 +13,7 @@ Qwen3 通用）：只消费解码后的 16kHz float32 音频，不消费识别�
 回退无说话人的原格式，不打扰既有行为。
 
 已知边界：
-- pyannote 3.0 上限 7 个说话人类别（实际建议 ≤6）；
+- 自动聚类的人数是估计值，已知人数时可手动指定；
 - 重叠抢话时 diarization 能检测到重叠，但 ASR 文字无法拆给两个人，
   整段归主导说话人；
 - Whisper 长 segment 跨说话人时整段标主导说话人（不做 turn 边界重切）。
@@ -85,7 +85,7 @@ def ensure_models(progress_cb=None, cancel_event=None) -> None:
 
 # ---------- 推理 ----------
 
-# pyannote 3.0 的说话人类别上限（FastClustering 指定人数时不得超此值）
+# HTTP 接口允许手动指定的人数上限。原生自动聚类不受此限制。
 MAX_SPEAKERS = 7
 
 _pipeline_cache: dict[int, object] = {}
@@ -128,6 +128,144 @@ def _get_pipeline(num_speakers: int | None):
         return pipe
 
 
+# 只在同一文件内比较声纹。限制匹配矩阵大小，避免长录音按发言数量平方增长。
+_PROFILE_LIMIT = 384
+_PROFILE_SIMILARITY = .48
+_MATCH_SIMILARITY = .32
+
+
+def _turn_vectors(samples, turns, progress, cancel_event):
+    """从每段发言中截取最多 6 秒独立语音，跳过太短、重叠或无有效声纹的片段。"""
+    import sherpa_onnx
+
+    path = asr_engine.MODEL_DIR / _EMBED_ENTRY["dir"] / _EMBED_ENTRY["files"][0]
+    extractor = sherpa_onnx.SpeakerEmbeddingExtractor(
+        sherpa_onnx.SpeakerEmbeddingExtractorConfig(model=str(path), num_threads=2))
+    indices, vectors, lengths = [], [], []
+    last_end = 0.
+    for i, t in enumerate(turns):
+        _check_cancel(cancel_event)
+        start = max(last_end, t["start"])
+        end = min(t["end"], turns[i + 1]["start"]) if i + 1 < len(turns) else t["end"]
+        last_end = max(last_end, t["end"])
+        a, b = int(start * 16000), min(len(samples), int(end * 16000))
+        if b - a > 96000:
+            a = (a + b) // 2 - 48000
+            b = a + 96000
+        if b - a >= 8800:  # 不足 0.55 秒时交给同组和相邻发言判断
+            stream = extractor.create_stream()
+            stream.accept_waveform(16000, samples[a:b])
+            stream.input_finished()
+            if extractor.is_ready(stream):
+                vec = np.asarray(extractor.compute(stream), dtype=np.float32)
+                norm = np.linalg.norm(vec)
+                if np.isfinite(norm) and norm > 1e-6:
+                    vectors.append(vec / norm)
+                    indices.append(i)
+                    lengths.append((b - a) / 16000)
+        if progress:
+            progress(i + 1, len(turns))
+    return np.asarray(indices, dtype=int), np.asarray(vectors), np.asarray(lengths)
+
+
+def _profiles(vectors, lengths, requested):
+    """平均连接聚类。按发言时长加权，避免把音色偶尔相似的两组串起来。"""
+    ids = np.flatnonzero(lengths >= .95)
+    if len(ids) < max(4, requested):
+        return None
+    if len(ids) > _PROFILE_LIMIT:
+        ids = ids[np.linspace(0, len(ids) - 1, _PROFILE_LIMIT, dtype=int)]
+    weights = np.minimum(lengths[ids], 5.)
+    means = vectors[ids].astype(np.float64)
+    # 保留未归一化的组均值，两组均值的点积就是跨组片段的加权平均相似度。
+    sims = means @ means.T
+    np.fill_diagonal(sims, -1.)
+    alive = np.ones(len(ids), dtype=bool)
+    for _ in range(len(ids) - max(1, requested)):
+        i, j = divmod(int(sims.argmax()), len(ids))
+        if sims[i, j] < _PROFILE_SIMILARITY:
+            break
+        total = weights[i] + weights[j]
+        means[i] = (means[i] * weights[i] + means[j] * weights[j]) / total
+        scores = (sims[i] * weights[i] + sims[j] * weights[j]) / total
+        weights[i] = total
+        alive[j] = False
+        sims[j, :] = sims[:, j] = -1.
+        scores[~alive] = -1.
+        scores[i] = -1.
+        sims[i, :] = sims[:, i] = scores
+    keep = np.flatnonzero(alive)
+    keep = keep[np.argsort(-weights[keep], kind="stable")]
+    if requested:
+        keep = keep[:requested]
+    else:
+        # 短促的孤立声响不足以单独建立身份。按抽样量调整，避免长节目淹没嘉宾。
+        minimum = min(10., max(2.4, .012 * weights[keep].sum()))
+        keep = keep[weights[keep] >= minimum]
+    if not len(keep):
+        return None
+    centers = means[keep]
+    centers /= np.linalg.norm(centers, axis=1, keepdims=True)
+    if requested or len(centers) == 1:
+        return centers
+    # 少量短句可能是来宾，也可能是抢话、远场或杂音。对不足抽样权重 2% 的组，
+    # 再用全场片段（包括未参与建组的片段）核对。反复匹配稳定的短连麦仍保留。
+    reliable = weights[keep] >= .02 * weights[alive].sum()
+    if not reliable.all():
+        scores = vectors @ centers.T
+        nearest = scores.argmax(axis=1)
+        for k in np.flatnonzero(~reliable):
+            matched = scores[nearest == k, k]
+            reliable[k] = len(matched) >= 2 and np.median(matched) >= .60
+    return centers[reliable] if reliable.any() else None
+
+
+def _match_profiles(turns, indices, vectors, lengths, centers):
+    """逐段匹配。声纹不足时优先用原组可靠发言的投票，再参考时间上最近的发言。"""
+    scores = vectors @ centers.T
+    votes = {}
+    labels = [None] * len(turns)
+    for i, row, length in zip(indices, scores, lengths):
+        best = int(row.argmax())
+        if row[best] < _MATCH_SIMILARITY:
+            continue
+        key = turns[i]["speaker"]
+        if key not in votes:
+            votes[key] = np.zeros(len(centers))
+        votes[key][best] += length * row[best] ** 2
+        labels[i] = best
+    dominant = {key: int(value.argmax()) for key, value in votes.items()}
+    for i, t in enumerate(turns):
+        if labels[i] is None:
+            labels[i] = dominant.get(t["speaker"])
+    known = [i for i, label in enumerate(labels) if label is not None]
+    if not known:
+        return
+    for i, t in enumerate(turns):
+        if labels[i] is not None:
+            t["speaker"] = labels[i]
+            continue
+        j = bisect_left(known, i)
+        prev = known[max(0, j - 1)]
+        after = known[min(j, len(known) - 1)]
+        closest = prev if t["start"] - turns[prev]["end"] <= turns[after]["start"] - t["end"] else after
+        t["speaker"] = labels[closest]
+
+
+def _refine_turns(samples, turns, requested, progress=None, cancel_event=None):
+    raw_count = len({t["speaker"] for t in turns})
+    if raw_count < 2 or len(turns) < 12:
+        return
+    indices, vectors, lengths = _turn_vectors(samples, turns, progress, cancel_event)
+    _check_cancel(cancel_event)
+    centers = _profiles(vectors, lengths, requested)
+    if centers is None or len(centers) > raw_count:
+        return
+    _match_profiles(turns, indices, vectors, lengths, centers)
+    print(f"[diarize] raw={raw_count} requested={requested} "
+          f"refined={len({t['speaker'] for t in turns})}", flush=True)
+
+
 def run(samples: np.ndarray, num_speakers: int | None = None,
         progress_cb=None, cancel_event=None) -> list[dict]:
     """对 16kHz float32 单声道音频做说话人分离。
@@ -141,17 +279,26 @@ def run(samples: np.ndarray, num_speakers: int | None = None,
         return []
 
     next_update = 0.
+    native_total = 0
 
     def _on_progress(processed: int, total: int) -> int:
         # sherpa 回调：返回非零值中止处理。取消语义与下载链路一致。
-        nonlocal next_update
+        nonlocal next_update, native_total
         if cancel_event is not None and cancel_event.is_set():
             return 1
         if (progress_cb and 0 <= processed <= total and total > 0
                 and (processed == total or time.monotonic() >= next_update)):
             next_update = time.monotonic() + .12
-            progress_cb(processed, total)
+            native_total = total
+            progress_cb(processed, total + max(1, total // 8))
         return int(cancel_event is not None and cancel_event.is_set())
+
+    def _on_refine(done, count):
+        nonlocal next_update
+        if progress_cb and native_total and time.monotonic() >= next_update:
+            next_update = time.monotonic() + .12
+            extra = max(1, native_total // 8)
+            progress_cb(native_total + extra * done // count, native_total + extra)
 
     with _error_boundary("load", component="说话人分离"):
         pipe = _get_pipeline(num_speakers)
@@ -169,6 +316,12 @@ def run(samples: np.ndarray, num_speakers: int | None = None,
               "speaker": int(seg.speaker)}
              for seg in result.sort_by_start_time()]
     turns.sort(key=lambda t: t["start"])
+    with _error_boundary("inference", component="说话人声纹复核"):
+        _refine_turns(samples, turns, max(0, int(num_speakers or 0)), _on_refine, cancel_event)
+    if progress_cb and native_total:
+        total = native_total + max(1, native_total // 8)
+        progress_cb(total, total)
+    _check_cancel(cancel_event)
     _renumber(turns)
     return turns
 
@@ -225,7 +378,7 @@ def bind_speakers(segments: list[dict], turns: list[dict]) -> None:
 
 
 def attach(result: dict, audio, num_speakers: int | None = None,
-           progress_cb=None, chunk_progress=None, cancel_event=None) -> int:
+           progress_cb=None, chunk_progress=None, cancel_event=None, *, split_runner=None) -> int:
     """转写结果就地注入说话人：result["segments"][i]["speaker"]。
 
     audio 为文件路径或已解码的 16kHz float32 数组；返回说话人数（无有效
@@ -241,7 +394,8 @@ def attach(result: dict, audio, num_speakers: int | None = None,
         samples = _decode_audio(audio, cancel_event=cancel_event)
     else:
         samples = _decode_audio(audio)
-    turns = run(samples, num_speakers, chunk_progress, cancel_event)
+    split = split_runner or run
+    turns = split(samples, num_speakers, chunk_progress, cancel_event)
     return _attach_turns(result, turns)
 
 
@@ -254,7 +408,8 @@ def _attach_turns(result, turns):
 
 
 def transcribe_with_speakers(model, samples, options, num_speakers=None,
-                             progress_cb=None, chunk_progress=None, cancel_event=None):
+                             progress_cb=None, chunk_progress=None, cancel_event=None,
+                             *, split_runner=None):
     """一份 PCM 两次推理。仅 GPU Whisper 同时跑 CPU 分离，CPU 引擎避免争抢线程。
 
     options 内的 progress_cb 报已识别音频秒数，外层两个回调仍分别报下载字节和分离块数。
@@ -268,7 +423,7 @@ def transcribe_with_speakers(model, samples, options, num_speakers=None,
         result = model.transcribe(samples, **options)
         _check_cancel(cancel_event)
         return result, attach(result, samples, num_speakers, progress_cb,
-                              chunk_progress, cancel_event)
+                              chunk_progress, cancel_event, split_runner=split_runner)
 
     ensure_models(progress_cb, cancel_event)
     # 本次识别报错时只停止对应的分离任务，不影响批队列中的后续文件。
@@ -282,7 +437,7 @@ def transcribe_with_speakers(model, samples, options, num_speakers=None,
     if Stop.is_set():
         raise DownloadCancelled()
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="diarize") as pool:
-        future = pool.submit(run, samples, num_speakers, chunk_progress, Stop)
+        future = pool.submit(split_runner or run, samples, num_speakers, chunk_progress, Stop)
         try:
             result = model.transcribe(samples, **options)
             turns = future.result()

@@ -108,6 +108,42 @@ def test_shortcut_failure_does_not_restore(app):
     assert result.status == "copied" and app.clip.text == "保留新文字"
 
 
+@pytest.mark.parametrize("raw,expected", [
+    ("思路是：，首先，听一遍。", "思路是：首先，听一遍。"),
+    ("思路是，：其次", "思路是：其次"),
+    ("例如, :，1,000 次", "例如：1,000 次"),
+    ("第一点： ,先听。", "第一点：先听。"),
+    ("看时间12:30，得分3.5，数量1,000。", "看时间12:30，得分3.5，数量1,000。"),
+    ("例如：首先，听一遍。", "例如：首先，听一遍。"),
+    ("English: one, two.", "English: one, two."),
+])
+def test_voice_colon_cleanup(raw, expected):
+    assert vi.normalize_punct(raw) == expected
+    assert vi.normalize_punct(expected) == expected
+
+
+@pytest.mark.parametrize("engine,parts,expected", [
+    ("qwen3", ["开场。音乐。", "游戏的。", "设计。结尾。"], "开场。音乐游戏的设计。结尾。"),
+    ("qwen3", ["先听。再试。"], "先听。再试。"),
+    ("qwen3", ["行吗？", "好！", "听，", "接着说：", "，开始。"], "行吗？好！听，接着说：开始。"),
+    ("qwen3", ["前半。 ", "  ", "后半。", ""], "前半后半。"),
+    ("qwen3", ["One.", "Two."], "One. Two."),
+    ("whisper", ["第一句。", "第二句。"], "第一句。第二句。"),
+])
+def test_voice_only_joins_qwen_chunks_before_insertion(app, engine, parts, expected):
+    app.engine = engine
+    app.settings.update(insert_mode="copy", punct_mode="on")
+    raw = vi.asr_engine._join_texts(parts)
+    result = {"text": raw, "segments": [{"text": t} for t in parts]}
+    app.model.transcribe.return_value = result
+    app._finish([np.ones((8000, 1))], None, "manual", time.perf_counter())
+    assert app.clip.text == expected
+    assert result["text"] == raw
+    assert [s["text"] for s in result["segments"]] == parts
+    app.model.transcribe.assert_called_once()
+    keyboard.send.assert_not_called()
+
+
 def test_clipboard_busy_retry(app, monkeypatch):
     copy = vi.pyperclip.copy
     monkeypatch.setattr(vi.pyperclip, "copy", Mock(side_effect=RuntimeError("fake")))

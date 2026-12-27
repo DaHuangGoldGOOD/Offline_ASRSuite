@@ -6,6 +6,11 @@
 支持引擎见 asr_engine.ENGINES：Whisper / SenseVoice / Paraformer / Qwen3-ASR，输出结构统一由
 适配层转换为 whisper 风格，字幕断句与 PR XML 导出对所有引擎生效。
 """
+if __name__ == "__main__":
+    # PyInstaller 子进程必须先分流，避免重新启动 Tk 窗口或重复初始化模型。
+    from multiprocessing import freeze_support
+    freeze_support()
+
 import json
 import os
 
@@ -291,7 +296,6 @@ class App:
             return
         self._loading_settings = True
         self.var_diarize.set(name == "多人访谈")
-        self.cmb_speakers.set("自动")
         for key, var in self.var_fmt.items():
             var.set(key == ("srt" if name == "视频字幕" else "txt"))
         self._loading_settings = False
@@ -884,11 +888,14 @@ class App:
         self.asr_progress.config(maximum=total or 1, value=done)
         done_chunks, chunks = f.get("split", (0, 0))
         if chunks:
-            split = f"CPU  第 {done_chunks} / {chunks} 块"
+            split = f"CPU  {int(100 * done_chunks / chunks)}%"
         elif not self._batch.get("diarize"):
             split = "未开启"
-        elif self._device_info.get("actual") == "cuda" or (total and done >= total):
-            split = "CPU  处理中"
+        elif f.get("split_began") is not None:
+            elapsed = _clock(time.monotonic() - f["split_began"])
+            split = f"CPU  检测语音区间  {elapsed}  ·  长录音可能需数分钟"
+        elif not f.get("duration"):
+            split = "等待音频解码"
         else:
             split = "等待语音识别完成"
         self.lbl_split.config(text="说话人分离    " + split)
@@ -947,7 +954,8 @@ class App:
             self.btn_cancel.config(text="中止当前文件")
         elif kind == "file_start":
             self._active = i = msg[1]
-            self.files[i].update(status=ST_RUNNING, elapsed="", asr=(0, 0), split=(0, 0))
+            self.files[i].update(status=ST_RUNNING, elapsed="", asr=(0, 0), split=(0, 0),
+                                 split_began=None, duration=0.)
             self._began = self._updated
             self._writing = False
             if not self.cancel_event.is_set():
@@ -957,6 +965,8 @@ class App:
             self._render()
         elif kind in ("asr", "split"):
             self.files[msg[1]][kind] = msg[2:4]
+            if kind == "split" and msg[3] == 0:
+                self.files[msg[1]]["split_began"] = self._updated
             if kind == "asr" and msg[2] == msg[3] and self._batch.get("diarize"):
                 self._phase = "正在分离说话人"
         elif kind == "duration":

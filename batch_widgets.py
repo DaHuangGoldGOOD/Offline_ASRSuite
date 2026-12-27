@@ -298,6 +298,7 @@ def _options(app, settings, formats, fonts, speakers):
     want = settings["diarize_speakers"]
     app.cmb_speakers.set(next((name for name, n in speakers.items() if n == want), "自动"))
     app.cmb_speakers.pack(side="left", padx=(8, 0))
+    note(who, text="已知人数时建议直接指定").pack(side="left", padx=(8, 0))
     app.cmb_speakers.bind("<<ComboboxSelected>>", app._options_changed)
     app.prompt_panel = ttk.Frame(main)
     app.lbl_prompt_hint = ttk.Label(app.prompt_panel)

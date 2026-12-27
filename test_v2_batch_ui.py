@@ -64,6 +64,44 @@ def pump(ui):
         time.sleep(.01)
 
 
+def test_speaker_detection_before_first_chunk_and_on_restart(app):
+    app._add_paths(["test.wav"])
+    app._batch = dict(app._current_settings(), diarize=True)
+    app.files[0]["settings"] = app._batch.copy()
+    app._message(("file_start", 0))
+    app._live_progress()
+    assert "等待音频解码" in app.lbl_split["text"]
+    app._message(("duration", 0, 7399.))
+    app._message(("split", 0, 0, 0))
+    app._live_progress()
+    assert "检测语音区间" in app.lbl_split["text"]
+    app._message(("split", 0, 1, 4))
+    app._live_progress()
+    assert "25%" in app.lbl_split["text"]
+    app._message(("file_start", 0))
+    assert app.files[0]["split_began"] is None
+
+
+def test_cpu_batch_uses_isolated_speaker_detection(app, monkeypatch):
+    import batch_worker
+    import numpy as np
+
+    pcm = np.zeros(16000, dtype=np.float32)
+    monkeypatch.setattr(gui.asr_engine, "_decode_audio", lambda *a, **kw: pcm)
+    split = Mock(return_value=[dict(start=0., end=1., speaker=0)])
+    monkeypatch.setattr(batch_worker, "run_isolated", split)
+    monkeypatch.setattr(gui.diarize, "downloaded", lambda: True)
+    monkeypatch.setattr(gui.diarize, "ensure_models", lambda *a: None)
+    app.var_diarize.set(True)
+    app._add_paths(["clip.wav"])
+    app._start()
+    pump(app)
+    split.assert_called_once()
+    assert split.call_args.args[0] is pcm
+    assert split.call_args.args[-1] is app.cancel_event
+    assert app.files[0]["status"] == gui.ST_DONE
+
+
 def test_settings_lock_progress_and_reuse(app, tmp_path):
     assert app.model is None
     app._add_paths(["abc/my.wav", "abc/my.wav", "other/my.wav"])
@@ -174,11 +212,13 @@ def test_qwen_preference_and_presets(app):
     assert "CPU" in app.lbl_device["text"]
     assert not app.lbl_warning["text"]
     assert app.var_device.get() == "cuda"
+    app.cmb_speakers.set("3 人")
     app._preset("单人课程")
     assert app._current_settings()["formats"] == ["txt"]
     assert not app.var_diarize.get()
     app._preset("多人访谈")
     assert app.cmb_speakers.instate(["!disabled"])
+    assert app._current_settings()["diarize_speakers"] == 3
     app._preset("视频字幕")
     assert app._current_settings()["formats"] == ["srt"]
     assert app.sub_panel.winfo_manager() and not app.pr_panel.winfo_manager()

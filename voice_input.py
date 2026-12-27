@@ -75,6 +75,9 @@ _PUNCT_RULES = [
     (re.compile(r"(?<!\d)\.(?!\d)"), "。"),
     (re.compile(r"\?"), "？"),
     (re.compile(r"!"), "！"),
+    # 说明性冒号旁若又生成了逗号，只保留冒号。兼容数字旁未转全角的符号。
+    (re.compile(r"[,，]+[ \t]*[:：]"), "："),
+    (re.compile(r"[:：][ \t]*[,，]+"), "："),
 ]
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 
@@ -152,12 +155,24 @@ except ImportError:
 
 
 def normalize_punct(text: str) -> str:
-    """识别文本含中文时，把英文标点换成中文标点；纯英文结果原样返回。"""
+    """中文口述统一标点并清理相邻的冒号和逗号，纯英文结果原样返回。"""
     if not _CJK_RE.search(text):
         return text
     for pat, rep in _PUNCT_RULES:
         text = pat.sub(rep, text)
     return text
+
+
+def _voice_text(result: dict, engine: str) -> str:
+    """只在口述输出时修正 Qwen3 分块末尾的句号，保留引擎原始分段。"""
+    text = result["text"].strip()
+    if engine == "qwen3":
+        parts = [part for s in result.get("segments", ()) if (part := s["text"].strip())]
+        if len(parts) > 1:
+            # 分块可能截断同一句话。按约定接受偶尔合并真句界，保留最后一段。
+            parts[:-1] = [part.removesuffix("。") for part in parts[:-1]]
+            text = asr_engine._join_texts(parts)
+    return normalize_punct(text)
 
 
 @dataclass(frozen=True)
@@ -638,7 +653,7 @@ class VoiceInput:
                 **({"prefetch": prefetch} if prefetch is not None else {}))
             decoded = time.perf_counter()
             self.asr_seconds = decoded - ready
-            text = normalize_punct(result["text"].strip())
+            text = _voice_text(result, self.engine)
             if self.settings.get("punct_mode") == "off":
                 text = strip_punct(text)
             if not text or self._closing:

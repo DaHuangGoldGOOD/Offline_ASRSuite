@@ -53,6 +53,29 @@ def test_thousands_separator_protected():
         "这次活动共有1,000人参加，", "非常热闹。"]
 
 
+def test_sentence_boundary_before_a_number():
+    assert split_text("Round 3. 5 players left.") == ["Round 3.", "5 players left."]
+    assert split_text("Round 3.5 ended.") == ["Round 3.5 ended."]
+    assert split_text("Finished.2026年再见。") == ["Finished.", "2026年再见。"]
+
+
+def test_short_fragments_keep_word_boundaries_when_merged():
+    assert split_text("Hi! Welcome.") == ["Hi! Welcome."]
+    assert split_text("All set? OK.") == ["All set? OK."]
+    assert split_text("I understand.", max_chars=8) == ["I understand."]
+    assert split_text("好！接着说吧。") == ["好！接着说吧。"]
+
+
+def test_numeric_sentence_boundary_with_speaker_and_timing():
+    subs = split_for_subtitles([
+        {"start": 1.0, "end": 5.0, "text": "Day 3. 5 more.", "speaker": 0}
+    ])
+    assert [s["text"] for s in subs] == ["Day 3.", "5 more."]
+    assert all(s["speaker"] == 0 for s in subs)
+    assert subs[0]["start"] == 1.0 and subs[0]["end"] == subs[1]["start"]
+    assert subs[1]["end"] == 5.0
+
+
 def test_merge_short_into_shorter_neighbor():
     # "哈哈。"不足 4 字，左边 8 字 > 右边 7 字，故并入右侧更短的邻居
     assert split_text("今天天气特别好。哈哈。明天也一样好。") == [

@@ -27,7 +27,8 @@ def _protect_numbers(parts: list[str]) -> list[str]:
     """标点夹在数字中间时（1,000 / 3.5 / 12:30 / 3:2）不拆，把碎片拼回去。"""
     out = []
     for p in parts:
-        if out and p[:1].isdigit() and out[-1][-1:] in (".", ",", ":", "："):
+        if (out and p[:1].isdigit() and out[-1][-1:] in (".", ",", ":", "：")
+                and out[-1][-2:-1].isdigit()):
             out[-1] += p  # 3.5 / 1,000 / 12:30 的前半
         elif out and out[-1][-1:].isdigit() and p[:1].isdigit():
             out[-1] += p
@@ -42,7 +43,8 @@ def _hard_cut(p: str, max_chars: int) -> list[str]:
     while len(p) > max_chars + _CUT_SLACK:
         cut = p.rfind(" ", 0, max_chars + 1)  # 有空格优先在空格断
         cut = max_chars if cut <= 0 else cut
-        out.append(p[:cut])
+        # 短片段可能还会合并，先保留原有的单词边界。
+        out.append(p[:cut + 1] if p[cut] == " " else p[:cut])
         p = p[cut:].lstrip(" ")
     out.append(p)
     return [x for x in out if x]
@@ -67,17 +69,13 @@ def _merge_short(pieces: list[str], max_chars: int) -> list[str]:
     pieces = list(pieces)
     i = 0
     while i < len(pieces) and len(pieces) > 1:
-        if len(pieces[i]) >= _MIN_PIECE:
+        if len(pieces[i].strip()) >= _MIN_PIECE:
             i += 1
             continue
         if i == 0:
             pieces[1] = pieces[0] + pieces[1]
             pieces.pop(0)
-        elif i == len(pieces) - 1:
-            pieces[i - 1] += pieces[i]
-            pieces.pop(i)
-            i -= 1
-        elif len(pieces[i - 1]) <= len(pieces[i + 1]):
+        elif i == len(pieces) - 1 or len(pieces[i - 1].strip()) <= len(pieces[i + 1].strip()):
             pieces[i - 1] += pieces[i]
             pieces.pop(i)
             i -= 1
@@ -85,10 +83,10 @@ def _merge_short(pieces: list[str], max_chars: int) -> list[str]:
             pieces[i + 1] = pieces[i] + pieces[i + 1]
             pieces.pop(i)
     # 收尾：最后一条仍是碎片时并入前一条（罕见超长也胜过一两个字单独成条）
-    if len(pieces) >= 2 and len(pieces[-1]) < _MIN_PIECE:
+    if len(pieces) >= 2 and len(pieces[-1].strip()) < _MIN_PIECE:
         pieces[-2] += pieces[-1]
         pieces.pop()
-    return pieces
+    return [p.strip() for p in pieces if p.strip()]
 
 
 def split_text(text: str, max_chars: int = 16) -> list[str]:
@@ -98,8 +96,11 @@ def split_text(text: str, max_chars: int = 16) -> list[str]:
         return []
     raw: list[str] = []
     for sent in _pieces(text, _SENT_SPLIT):
+        # 句间有空白时不能把 "3. 5" 拼成 "3.5"。合并完短句再去掉字幕首尾空白。
+        if raw and sent[0].isspace():
+            raw[-1] += " "
         raw += _split_long(sent.strip().strip("，,、：:"), max_chars)
-    # 句末英文句点会把 3.5 这类小数切开，按"前片末尾是数字+后片开头是数字"拼回
+    # 句末英文句点会把 3.5 这类小数切开，只拼回原本相连的数字。
     return _merge_short(_protect_numbers([p for p in raw if p]), max_chars)
 
 
